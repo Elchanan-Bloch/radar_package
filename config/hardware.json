@@ -1,0 +1,4 @@
+{
+  "single_thread_blas": true,
+  "cpu_core": 0
+}

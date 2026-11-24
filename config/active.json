@@ -1,0 +1,13 @@
+{
+  "pipeline": "baseline_mm",
+  "overrides": {
+    "instances": ["A_1.npz", "B_1.npz", "C_1.npz", "D_1.npz"],
+    "time_limits": [5.0]
+  },
+
+  "pipeline": "baseline_mm",
+  "overrides": {
+    "instances": ["A_1.npz", "D_1.npz"],
+    "time_limits": [1.0, 20.0]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "baseline_gd",
+  "stages": [
+    {
+      "step": "baseline_gd",
+      "time_share": 1.0,
+      "params": {}
+    }
+  ]
+}

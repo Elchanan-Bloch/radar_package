@@ -1,0 +1,6 @@
+{
+  "track_progress": true,
+  "log_interval_sec": 0.025,
+  "save_solutions": true,
+  "git_mode": "record"
+}

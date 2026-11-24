@@ -1,0 +1,10 @@
+{
+  "name": "cd_only",
+  "stages": [
+    {
+      "step": "cd_numba",
+      "time_share": 1.0,
+      "params": {}
+    }
+  ]
+}
