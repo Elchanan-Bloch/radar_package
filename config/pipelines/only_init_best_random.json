@@ -1,0 +1,12 @@
+{
+  "name": "only_init_best_random",
+  "stages": [
+    {
+      "step": "init_best_random",
+      "time_share": 1.0,
+      "params": {
+        "n_samples": 128
+      }
+    }
+  ]
+}

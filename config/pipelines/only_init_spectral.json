@@ -1,0 +1,10 @@
+{
+  "name": "only_init_spectral",
+  "stages": [
+    {
+      "step": "init_spectral",
+      "time_share": 1.0,
+      "params": {}
+    }
+  ]
+}
