@@ -4,6 +4,31 @@ from steps import STEP_REGISTRY
 from .scheduler import AdaptiveScheduler
 
 
+def _prepare_stage(stage, param, global_remaining):
+    """Adapt stage parameters to instance properties and enforce pre-flight time guards."""
+    step_name = stage["step"]
+    params = dict(stage.get("params", {}))
+
+    if step_name == "bm_relaxation":
+        # Pre-flight time guard: skip BM relaxation if time is too tight for large N
+        if param.N >= 2048 and global_remaining < 0.8:
+            return None, True
+
+        if params.get("rank") == "auto":
+            if param.N <= 256 and (2 * param.K < param.N - 1):
+                params["rank"] = "full"
+                params.setdefault("seed_weight", 0.0)
+            else:
+                params["rank"] = 2
+
+        # Only bias first column with x if wanted signals exist (J > 0)
+        if "seed_weight" not in params:
+            J = getattr(param, "J", 0)
+            params["seed_weight"] = 2.0 if J > 0 else 0.0
+
+    return params, False
+
+
 def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
     t_start = time.perf_counter()
     safety_buffer = 0.06
@@ -16,6 +41,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
 
     global_iter = 0
     last_log_time = -1e9
+    shared_ctx = {"V": None}
 
     if tracker is not None:
         tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
@@ -32,11 +58,24 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
 
         step_name = stage["step"]
         step_fn = STEP_REGISTRY[step_name]
-        step_params = stage.get("params", {})
+        step_params, skip_stage = _prepare_stage(stage, param, global_remaining)
+        if skip_stage:
+            continue
+
+        if shared_ctx["V"] is not None:
+            step_params["_shared_V"] = shared_ctx["V"]
+
         share = stage.get("time_share", 1.0) / total_share
         stage_budget = (max_time - safety_buffer) * share
 
-        scheduler = AdaptiveScheduler(N=param.N, stage_budget_sec=stage_budget)
+        quantum = float(step_params.get("quantum_sec", 0.03))
+        min_block = int(step_params.get("min_block_iters", 1))
+        scheduler = AdaptiveScheduler(
+            N=param.N,
+            stage_budget_sec=stage_budget,
+            target_quantum_sec=quantum,
+            min_block_iters=min_block,
+        )
         stage_start = time.perf_counter()
         state = None
 
@@ -59,27 +98,28 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
             elapsed_total = time.perf_counter() - t_start
             should_log = (tracker is not None) and ((elapsed_total - last_log_time) >= log_interval_sec or converged)
 
-            if should_log or converged or stage_idx == len(stages) - 1:
-                # Evaluate objective in wrapper only when logging or checking stage result
-                if should_log or converged:
-                    cur_obj = float(param.objective(x))
-                    if cur_obj < best_obj:
-                        best_obj = cur_obj
-                        best_x = x.copy()
-                    if should_log:
-                        tracker.record_trace(
-                            stage_idx=stage_idx,
-                            step_name=step_name,
-                            iter_num=global_iter,
-                            elapsed_sec=elapsed_total,
-                            objective=cur_obj,
-                        )
-                        last_log_time = elapsed_total
+            if should_log or converged:
+                cur_obj = float(param.objective(x))
+                if cur_obj < best_obj:
+                    best_obj = cur_obj
+                    best_x = x.copy()
+                if should_log:
+                    tracker.record_trace(
+                        stage_idx=stage_idx,
+                        step_name=step_name,
+                        iter_num=global_iter,
+                        elapsed_sec=elapsed_total,
+                        objective=cur_obj,
+                    )
+                    last_log_time = elapsed_total
 
             if converged:
                 break
 
-        # Ensure best_x is updated at the end of every stage
+        # Propagate rank-r matrix V if produced by this stage
+        if isinstance(state, dict) and "V" in state:
+            shared_ctx["V"] = state["V"]
+
         stage_end_obj = float(param.objective(x))
         if stage_end_obj < best_obj:
             best_obj = stage_end_obj
@@ -94,6 +134,12 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
                 objective=best_obj,
             )
             last_log_time = time.perf_counter() - t_start
+
+        # Stop entire pipeline early if global optimality was mathematically certified
+        if isinstance(state, dict) and state.get("certified_optimal", False):
+            best_x = x.copy()
+            best_obj = stage_end_obj
+            break
 
     total_elapsed = time.perf_counter() - t_start
     return best_x, best_obj, total_elapsed, global_iter

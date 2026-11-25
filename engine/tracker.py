@@ -44,7 +44,8 @@ class ExperimentStorage:
     def __init__(self, cfg, base_dir="experiments"):
         ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         exp_name = cfg["pipeline"].get("name", cfg["pipeline_name"])
-        self.exp_dir = os.path.join(base_dir, f"{ts}_{exp_name}")
+        self.exp_folder = f"{ts}_{exp_name}"
+        self.exp_dir = os.path.join(base_dir, self.exp_folder)
         os.makedirs(self.exp_dir, exist_ok=True)
 
         self.git_info = get_git_info()
@@ -53,6 +54,7 @@ class ExperimentStorage:
                 fh.write(self.git_info["diff"])
 
         meta = {
+            "exp_folder": self.exp_folder,
             "timestamp": ts,
             "git_commit": self.git_info["commit"],
             "git_dirty": self.git_info["dirty"],
@@ -67,6 +69,7 @@ class ExperimentStorage:
 
     def add_run_result(self, instance_name, kind, N, max_time, seed, status, elapsed, init_obj, final_obj, total_iters, collector, x_final):
         self.summary_rows.append({
+            "exp_folder": self.exp_folder,
             "instance": instance_name,
             "kind": kind,
             "N": N,
@@ -79,7 +82,8 @@ class ExperimentStorage:
             "total_iters": total_iters,
         })
         if collector is not None:
-            self.trace_rows.extend(collector.rows)
+            for row in collector.rows:
+                self.trace_rows.append((self.exp_folder,) + row)
         if x_final is not None:
             key = f"{instance_name.replace('.npz', '')}_t{int(max_time)}_s{seed}"
             self.solutions[key] = x_final
@@ -98,7 +102,7 @@ class ExperimentStorage:
             traces_path = os.path.join(self.exp_dir, "traces.csv")
             with open(traces_path, "w", newline="", encoding="utf-8") as fh:
                 writer = csv.writer(fh)
-                writer.writerow(["instance", "max_time", "seed", "stage_idx", "step", "iter", "time_sec", "objective"])
+                writer.writerow(["exp_folder", "instance", "max_time", "seed", "stage_idx", "step", "iter", "time_sec", "objective"])
                 writer.writerows(self.trace_rows)
 
         # Save solutions.npz

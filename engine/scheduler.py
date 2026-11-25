@@ -1,13 +1,15 @@
 class AdaptiveScheduler:
-    def __init__(self, N, stage_budget_sec, target_quantum_sec=0.03):
+    def __init__(self, N, stage_budget_sec, target_quantum_sec=0.03, min_block_iters=1):
         self.N = N
         self.stage_budget_sec = stage_budget_sec
         self.target_quantum_sec = target_quantum_sec
+        self.min_block_iters = min_block_iters
         self.ema_iter_time = None
         self.total_iters = 0
 
     def initial_batch_size(self):
-        # Conservative initial guess based on N to avoid overshooting time
+        if self.min_block_iters > 1:
+            return self.min_block_iters
         if self.N <= 128:
             return 25
         elif self.N <= 1024:
@@ -26,13 +28,12 @@ class AdaptiveScheduler:
         if self.ema_iter_time is None:
             return self.initial_batch_size()
 
-        # Aim for target_quantum_sec per call, capped by remaining budget
-        safe_budget = remaining_budget * 0.85
+        safe_budget = remaining_budget * 0.90
         max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
         if max_affordable < 1:
             return 0
 
-        desired = max(1, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
+        desired = max(self.min_block_iters, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
         return min(desired, max_affordable)
 
     def update(self, iters_done, batch_elapsed_sec):
@@ -43,5 +44,4 @@ class AdaptiveScheduler:
         if self.ema_iter_time is None:
             self.ema_iter_time = measured_per_iter
         else:
-            # Exponential moving average to adapt smoothly to runtime speed
             self.ema_iter_time = 0.7 * self.ema_iter_time + 0.3 * measured_per_iter
