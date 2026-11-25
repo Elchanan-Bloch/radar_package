@@ -1,7 +1,7 @@
 {
-  "pipeline": "hybrid_v2_long",
+  "pipeline": "hybrid_v2_short",
   "overrides": {
     "instances": "all",
-    "time_limits": [20.0]
+    "time_limits": [5.0]
   }
 }
