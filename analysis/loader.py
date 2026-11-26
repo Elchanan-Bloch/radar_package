@@ -77,14 +77,24 @@ def load_experiments(exp_args=None, base_dir="experiments"):
     return experiments
 
 
-def compute_reference_minima(experiments, base_dir="experiments", eps=1e-5):
+def compute_reference_minima(
+    experiments,
+    base_dir="experiments",
+    ref_json="experiments/reference_optima/reference_optima.json",
+    eps=1e-5,
+):
     """
-    Scan all available experiments to find the lowest objective ever reached per instance,
-    then subtract a tiny epsilon so log10(f(t) - f_ref) is well-defined and never hits log(0).
+    Use precomputed pseudo-global optima from data/reference_optima.json if available,
+    falling back to the lowest objective recorded across all experiments.
     """
-    all_dirs = [d for d in glob.glob(os.path.join(base_dir, "*")) if os.path.isdir(d)]
     min_by_inst = {}
+    if os.path.exists(ref_json):
+        with open(ref_json, "r", encoding="utf-8") as fh:
+            ref_data = json.load(fh)
+        for inst, info in ref_data.items():
+            min_by_inst[inst] = float(info["best_objective"])
 
+    all_dirs = [d for d in glob.glob(os.path.join(base_dir, "*")) if os.path.isdir(d)]
     for d in all_dirs:
         sum_path = os.path.join(d, "summary.csv")
         if os.path.exists(sum_path):
@@ -94,7 +104,6 @@ def compute_reference_minima(experiments, base_dir="experiments", eps=1e-5):
                 if inst not in min_by_inst or val < min_by_inst[inst]:
                     min_by_inst[inst] = val
 
-    # Also check currently loaded experiments
     for exp in experiments:
         for inst, grp in exp["summary"].groupby("instance"):
             val = float(grp["final_objective"].min())

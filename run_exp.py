@@ -8,6 +8,7 @@ import glob
 import problem
 from engine.config_loader import load_experiment_config
 from engine.executor import execute_pipeline
+from engine.reference import update_reference_if_better
 from engine.tracker import ExperimentStorage, RunTraceCollector
 
 
@@ -49,11 +50,22 @@ def main():
                     tracker=collector,
                     log_interval_sec=log_cfg["log_interval_sec"],
                 )
+
                 x_proj = problem.project(best_x, param)
                 final_obj = float(problem.objective(x_proj, param))
                 status = "ok" if elapsed <= max_t else "late"
 
                 print(f"{name:10s} {max_t:6.1f} {seed:5d} {status:>6s} {elapsed:7.3f} {total_iters:7d} {final_obj:16.10g}")
+
+                if status == "ok":
+                    improved, prev_f = update_reference_if_better(
+                        instance_name=name,
+                        objective_val=final_obj,
+                        x_vec=x_proj,
+                        source=f"{storage.exp_folder} (T={max_t}s, seed={seed})",
+                    )
+                    if improved:
+                        print(f"  ★ New reference optimum for {name}: {final_obj:.6f} (prev: {prev_f:.6f})")
 
                 storage.add_run_result(
                     instance_name=name,
