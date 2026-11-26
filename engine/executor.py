@@ -2,31 +2,43 @@ import time
 import numpy as np
 from steps import STEP_REGISTRY
 from .scheduler import AdaptiveScheduler
+from .policy import compute_adaptive_plan
 
 
-def _prepare_stage(stage, param, global_remaining):
-    """Adapt stage parameters to instance properties and enforce pre-flight time guards."""
-    step_name = stage["step"]
-    params = dict(stage.get("params", {}))
+def _resolve_stages(pipeline_cfg, param, max_time):
+    """Apply continuous adaptive policy if enabled, otherwise use static stage config."""
+    stages = [dict(s) for s in pipeline_cfg["stages"]]
+    if pipeline_cfg.get("policy") != "adaptive":
+        return stages
 
-    if step_name == "bm_relaxation":
-        # Pre-flight time guard: skip BM relaxation if time is too tight for large N
-        if param.N >= 2048 and global_remaining < 0.8:
-            return None, True
+    plan = compute_adaptive_plan(param, max_time)
+    resolved = []
+    for st in stages:
+        role = st.get("role", st["step"])
+        share = plan["shares"].get(role, st.get("time_share", 0.0))
+        if share <= 0.0:
+            continue
 
-        if params.get("rank") == "auto":
-            if param.N <= 256 and (2 * param.K < param.N - 1):
-                params["rank"] = "full"
-                params.setdefault("seed_weight", 0.0)
-            else:
-                params["rank"] = 2
+        params = dict(st.get("params", {}))
+        if role == "bm_r4":
+            params["rank"] = 4
+            params["seed_weight"] = plan["seed_weight"]
+        elif role == "bm_r2":
+            params["rank"] = 2
+            params["from_shared_V"] = plan["use_rank4"]
+            if not plan["use_rank4"]:
+                params["seed_weight"] = plan["seed_weight"]
+        elif role == "cd_bridge":
+            params["max_iters"] = plan["cd_max_iters"]
+        elif role in ("lbfgs32", "lbfgs64"):
+            params["quantum_sec"] = plan["lbfgs_quantum"]
+            params["min_block_iters"] = plan["lbfgs_min_block"]
 
-        # Only bias first column with x if wanted signals exist (J > 0)
-        if "seed_weight" not in params:
-            J = getattr(param, "J", 0)
-            params["seed_weight"] = 2.0 if J > 0 else 0.0
+        st["time_share"] = share
+        st["params"] = params
+        resolved.append(st)
 
-    return params, False
+    return resolved
 
 
 def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
@@ -47,8 +59,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
         tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
         last_log_time = 0.0
 
-    stages = pipeline_cfg["stages"]
-    total_share = sum(s.get("time_share", 1.0) for s in stages)
+    stages = _resolve_stages(pipeline_cfg, param, max_time - safety_buffer)
 
     for stage_idx, stage in enumerate(stages):
         now = time.perf_counter()
@@ -58,18 +69,21 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
 
         step_name = stage["step"]
         step_fn = STEP_REGISTRY[step_name]
-        step_params, skip_stage = _prepare_stage(stage, param, global_remaining)
-        if skip_stage:
-            continue
-
+        step_params = dict(stage.get("params", {}))
         if shared_ctx["V"] is not None:
             step_params["_shared_V"] = shared_ctx["V"]
 
-        share = stage.get("time_share", 1.0) / total_share
-        stage_budget = (max_time - safety_buffer) * share
+        remaining_share_sum = sum(s.get("time_share", 1.0) for s in stages[stage_idx:])
+        stage_budget = max(0.0, global_remaining) * (
+                stage.get("time_share", 1.0) / max(remaining_share_sum, 1e-12)
+        )
 
         quantum = float(step_params.get("quantum_sec", 0.03))
         min_block = int(step_params.get("min_block_iters", 1))
+        max_stage_iters = step_params.get("max_iters", None)
+        if max_stage_iters is not None:
+            max_stage_iters = int(max_stage_iters)
+
         scheduler = AdaptiveScheduler(
             N=param.N,
             stage_budget_sec=stage_budget,
@@ -77,9 +91,13 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
             min_block_iters=min_block,
         )
         stage_start = time.perf_counter()
+        stage_iters = 0
         state = None
 
         while True:
+            if max_stage_iters is not None and stage_iters >= max_stage_iters:
+                break
+
             now = time.perf_counter()
             stage_elapsed = now - stage_start
             global_remaining = (t_start + max_time) - now
@@ -87,12 +105,15 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
             n_iters = scheduler.next_batch_size(stage_elapsed, global_remaining, safety_buffer=safety_buffer)
             if n_iters <= 0:
                 break
+            if max_stage_iters is not None:
+                n_iters = min(n_iters, max_stage_iters - stage_iters)
 
             b_start = time.perf_counter()
             x, state, done_iters, converged = step_fn(x, param, state, n_iters, rng, step_params)
             b_elapsed = time.perf_counter() - b_start
 
             scheduler.update(done_iters, b_elapsed)
+            stage_iters += done_iters
             global_iter += done_iters
 
             elapsed_total = time.perf_counter() - t_start
@@ -116,7 +137,6 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
             if converged:
                 break
 
-        # Propagate rank-r matrix V if produced by this stage
         if isinstance(state, dict) and "V" in state:
             shared_ctx["V"] = state["V"]
 
@@ -135,7 +155,6 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
             )
             last_log_time = time.perf_counter() - t_start
 
-        # Stop entire pipeline early if global optimality was mathematically certified
         if isinstance(state, dict) and state.get("certified_optimal", False):
             best_x = x.copy()
             best_obj = stage_end_obj

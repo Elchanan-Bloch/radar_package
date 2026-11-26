@@ -49,7 +49,7 @@ def step_lbfgs_phase(x, param, state, n_iters, rng, params):
             "maxcor": m,
             "ftol": 0.0,
             "gtol": 0.0,
-            "maxfun": max(10, int(n_iters) * 5),
+            "maxfun": max(5, int(n_iters * 1.6)),
         },
     )
 

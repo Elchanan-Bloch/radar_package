@@ -8,16 +8,12 @@ class AdaptiveScheduler:
         self.total_iters = 0
 
     def initial_batch_size(self):
-        if self.min_block_iters > 1:
-            return self.min_block_iters
+        # Always probe with a tiny batch first so we measure true per-iter cost before large blocks
         if self.N <= 128:
-            return 25
-        elif self.N <= 1024:
-            return 5
-        else:
-            return 1
+            return min(10, max(1, self.min_block_iters))
+        return 1
 
-    def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.06):
+    def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.05):
         usable_global = global_remaining_sec - safety_buffer
         usable_stage = self.stage_budget_sec - stage_elapsed_sec
         remaining_budget = min(usable_global, usable_stage)
@@ -28,12 +24,14 @@ class AdaptiveScheduler:
         if self.ema_iter_time is None:
             return self.initial_batch_size()
 
-        safe_budget = remaining_budget * 0.90
+        # Use 97% of remaining budget (safety_buffer is already subtracted above)
+        safe_budget = remaining_budget * 0.97
         max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
         if max_affordable < 1:
             return 0
 
         desired = max(self.min_block_iters, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
+        # Taper smoothly at the end of the stage instead of stopping early
         return min(desired, max_affordable)
 
     def update(self, iters_done, batch_elapsed_sec):
