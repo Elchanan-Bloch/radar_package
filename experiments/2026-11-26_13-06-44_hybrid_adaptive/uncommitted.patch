@@ -1,0 +1,305 @@
+diff --git a/config/active.json b/config/active.json
+index 6030924..1a41f49 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,7 +1,7 @@
+ {
+-  "pipeline": "hybrid_v2_short",
++  "pipeline": "hybrid_adaptive",
+   "overrides": {
+     "instances": "all",
+-    "time_limits": [5.0]
++    "time_limits": [5.0, 20.0]
+   }
+ }
+\ No newline at end of file
+diff --git a/config/pipelines/hybrid_adaptive.json b/config/pipelines/hybrid_adaptive.json
+new file mode 100644
+index 0000000..dec40b1
+--- /dev/null
++++ b/config/pipelines/hybrid_adaptive.json
+@@ -0,0 +1,14 @@
++{
++  "name": "hybrid_adaptive",
++  "policy": "adaptive",
++  "stages": [
++    { "role": "init",      "step": "init_wanted_chirp", "params": {} },
++    { "role": "bm_r4",     "step": "bm_relaxation",     "params": { "precision32": true } },
++    { "role": "bm_r2",     "step": "bm_relaxation",     "params": { "precision32": true } },
++    { "role": "round",     "step": "bm_round",          "params": { "mode": "best", "n_dirs": 30 } },
++    { "role": "certify",   "step": "certify_optimal",   "params": { "max_n": 384 } },
++    { "role": "cd_bridge", "step": "cd_numba",          "params": {} },
++    { "role": "lbfgs32",   "step": "lbfgs_phase",       "params": { "precision32": true } },
++    { "role": "lbfgs64",   "step": "lbfgs_phase",       "params": { "precision32": false } }
++  ]
++}
+\ No newline at end of file
+diff --git a/engine/executor.py b/engine/executor.py
+index 9a1ee86..d8333c5 100644
+--- a/engine/executor.py
++++ b/engine/executor.py
+@@ -2,31 +2,43 @@ import time
+ import numpy as np
+ from steps import STEP_REGISTRY
+ from .scheduler import AdaptiveScheduler
++from .policy import compute_adaptive_plan
+ 
+ 
+-def _prepare_stage(stage, param, global_remaining):
+-    """Adapt stage parameters to instance properties and enforce pre-flight time guards."""
+-    step_name = stage["step"]
+-    params = dict(stage.get("params", {}))
++def _resolve_stages(pipeline_cfg, param, max_time):
++    """Apply continuous adaptive policy if enabled, otherwise use static stage config."""
++    stages = [dict(s) for s in pipeline_cfg["stages"]]
++    if pipeline_cfg.get("policy") != "adaptive":
++        return stages
+ 
+-    if step_name == "bm_relaxation":
+-        # Pre-flight time guard: skip BM relaxation if time is too tight for large N
+-        if param.N >= 2048 and global_remaining < 0.8:
+-            return None, True
++    plan = compute_adaptive_plan(param, max_time)
++    resolved = []
++    for st in stages:
++        role = st.get("role", st["step"])
++        share = plan["shares"].get(role, st.get("time_share", 0.0))
++        if share <= 0.0:
++            continue
+ 
+-        if params.get("rank") == "auto":
+-            if param.N <= 256 and (2 * param.K < param.N - 1):
+-                params["rank"] = "full"
+-                params.setdefault("seed_weight", 0.0)
+-            else:
+-                params["rank"] = 2
++        params = dict(st.get("params", {}))
++        if role == "bm_r4":
++            params["rank"] = 4
++            params["seed_weight"] = plan["seed_weight"]
++        elif role == "bm_r2":
++            params["rank"] = 2
++            params["from_shared_V"] = plan["use_rank4"]
++            if not plan["use_rank4"]:
++                params["seed_weight"] = plan["seed_weight"]
++        elif role == "cd_bridge":
++            params["max_iters"] = plan["cd_max_iters"]
++        elif role in ("lbfgs32", "lbfgs64"):
++            params["quantum_sec"] = plan["lbfgs_quantum"]
++            params["min_block_iters"] = plan["lbfgs_min_block"]
+ 
+-        # Only bias first column with x if wanted signals exist (J > 0)
+-        if "seed_weight" not in params:
+-            J = getattr(param, "J", 0)
+-            params["seed_weight"] = 2.0 if J > 0 else 0.0
++        st["time_share"] = share
++        st["params"] = params
++        resolved.append(st)
+ 
+-    return params, False
++    return resolved
+ 
+ 
+ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
+@@ -47,7 +59,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+         tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
+         last_log_time = 0.0
+ 
+-    stages = pipeline_cfg["stages"]
++    stages = _resolve_stages(pipeline_cfg, param, max_time - safety_buffer)
+     total_share = sum(s.get("time_share", 1.0) for s in stages)
+ 
+     for stage_idx, stage in enumerate(stages):
+@@ -58,10 +70,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+         step_name = stage["step"]
+         step_fn = STEP_REGISTRY[step_name]
+-        step_params, skip_stage = _prepare_stage(stage, param, global_remaining)
+-        if skip_stage:
+-            continue
+-
++        step_params = dict(stage.get("params", {}))
+         if shared_ctx["V"] is not None:
+             step_params["_shared_V"] = shared_ctx["V"]
+ 
+@@ -70,6 +79,10 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+         quantum = float(step_params.get("quantum_sec", 0.03))
+         min_block = int(step_params.get("min_block_iters", 1))
++        max_stage_iters = step_params.get("max_iters", None)
++        if max_stage_iters is not None:
++            max_stage_iters = int(max_stage_iters)
++
+         scheduler = AdaptiveScheduler(
+             N=param.N,
+             stage_budget_sec=stage_budget,
+@@ -77,9 +90,13 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             min_block_iters=min_block,
+         )
+         stage_start = time.perf_counter()
++        stage_iters = 0
+         state = None
+ 
+         while True:
++            if max_stage_iters is not None and stage_iters >= max_stage_iters:
++                break
++
+             now = time.perf_counter()
+             stage_elapsed = now - stage_start
+             global_remaining = (t_start + max_time) - now
+@@ -87,12 +104,15 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             n_iters = scheduler.next_batch_size(stage_elapsed, global_remaining, safety_buffer=safety_buffer)
+             if n_iters <= 0:
+                 break
++            if max_stage_iters is not None:
++                n_iters = min(n_iters, max_stage_iters - stage_iters)
+ 
+             b_start = time.perf_counter()
+             x, state, done_iters, converged = step_fn(x, param, state, n_iters, rng, step_params)
+             b_elapsed = time.perf_counter() - b_start
+ 
+             scheduler.update(done_iters, b_elapsed)
++            stage_iters += done_iters
+             global_iter += done_iters
+ 
+             elapsed_total = time.perf_counter() - t_start
+@@ -116,7 +136,6 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             if converged:
+                 break
+ 
+-        # Propagate rank-r matrix V if produced by this stage
+         if isinstance(state, dict) and "V" in state:
+             shared_ctx["V"] = state["V"]
+ 
+@@ -135,7 +154,6 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             )
+             last_log_time = time.perf_counter() - t_start
+ 
+-        # Stop entire pipeline early if global optimality was mathematically certified
+         if isinstance(state, dict) and state.get("certified_optimal", False):
+             best_x = x.copy()
+             best_obj = stage_end_obj
+diff --git a/engine/policy.py b/engine/policy.py
+new file mode 100644
+index 0000000..4d4721b
+--- /dev/null
++++ b/engine/policy.py
+@@ -0,0 +1,63 @@
++import numpy as np
++
++
++def compute_adaptive_plan(param, max_time):
++    """
++    Generic, continuous resource allocation policy based on asymptotic O(N^2) sweep cost,
++    dimensionless sweep budget S = T / (c * N^2), and wanted-signal count J.
++    """
++    N = max(1, int(param.N))
++    J = int(getattr(param, "J", 0))
++
++    # Empirical single-precision sweep duration: ~3.5 ns * N^2
++    c_sweep = 3.5e-9
++    sweep_sec = max(1e-6, c_sweep * (N ** 2))
++    s_budget = max_time / sweep_sec  # Dimensionless sweep budget
++
++    # Run BM relaxation whenever we can afford at least ~15 sweeps total
++    run_bm = s_budget >= 15.0
++
++    # Continuous share for BM relaxation: grows logarithmically with sweep budget and with J
++    chirp_bonus = 0.08 * (J / (J + 4.0)) if J > 0 else 0.0
++    frac_bm = float(np.clip(0.42 + 0.08 * np.log(max(s_budget / 80.0, 0.1)) + chirp_bonus, 0.38, 0.72))
++    if not run_bm:
++        frac_bm = 0.0
++
++    # Use two-stage rank reduction (4 -> 2) when sweep budget is ample
++    use_rank4 = run_bm and (s_budget >= 320.0)
++
++    # Remaining budget goes to polish (CD bridge + L-BFGS)
++    fixed_overhead = 0.03 if run_bm else 0.02
++    rem_frac = max(0.10, 1.0 - fixed_overhead - frac_bm)
++
++    frac_cd = min(0.10, 0.22 * rem_frac)
++    cd_max_iters = int(np.clip(np.floor(0.035 * s_budget), 8, 18))
++
++    frac_lbfgs_total = max(0.05, rem_frac - frac_cd)
++    frac_lbfgs32 = 0.82 * frac_lbfgs_total
++    frac_lbfgs64 = 0.18 * frac_lbfgs_total
++
++    # Continuous L-BFGS block sizing (~3 continuous blocks across polish window)
++    t_polish = max_time * frac_lbfgs_total
++    lbfgs_iter_est = 1.8 * sweep_sec
++    lbfgs_quantum = max(0.15, 0.30 * t_polish)
++    lbfgs_min_block = int(np.clip(np.floor((0.25 * t_polish) / lbfgs_iter_est), 15, 45))
++
++    return {
++        "run_bm": run_bm,
++        "use_rank4": use_rank4,
++        "seed_weight": 2.0 if J > 0 else 0.0,
++        "shares": {
++            "init": 0.015,
++            "bm_r4": 0.60 * frac_bm if use_rank4 else 0.0,
++            "bm_r2": (0.40 * frac_bm if use_rank4 else frac_bm) if run_bm else 0.0,
++            "round": 0.01 if run_bm else 0.0,
++            "certify": 0.005,
++            "cd_bridge": frac_cd,
++            "lbfgs32": frac_lbfgs32,
++            "lbfgs64": frac_lbfgs64,
++        },
++        "cd_max_iters": cd_max_iters,
++        "lbfgs_quantum": lbfgs_quantum,
++        "lbfgs_min_block": lbfgs_min_block,
++    }
+\ No newline at end of file
+diff --git a/engine/scheduler.py b/engine/scheduler.py
+index 3591243..68c67d2 100644
+--- a/engine/scheduler.py
++++ b/engine/scheduler.py
+@@ -8,16 +8,12 @@ class AdaptiveScheduler:
+         self.total_iters = 0
+ 
+     def initial_batch_size(self):
+-        if self.min_block_iters > 1:
+-            return self.min_block_iters
++        # Always probe with a tiny batch first so we measure true per-iter cost before large blocks
+         if self.N <= 128:
+-            return 25
+-        elif self.N <= 1024:
+-            return 5
+-        else:
+-            return 1
++            return min(10, max(1, self.min_block_iters))
++        return 1
+ 
+-    def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.06):
++    def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.05):
+         usable_global = global_remaining_sec - safety_buffer
+         usable_stage = self.stage_budget_sec - stage_elapsed_sec
+         remaining_budget = min(usable_global, usable_stage)
+@@ -28,12 +24,14 @@ class AdaptiveScheduler:
+         if self.ema_iter_time is None:
+             return self.initial_batch_size()
+ 
+-        safe_budget = remaining_budget * 0.90
++        # Use 97% of remaining budget (safety_buffer is already subtracted above)
++        safe_budget = remaining_budget * 0.97
+         max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
+         if max_affordable < 1:
+             return 0
+ 
+         desired = max(self.min_block_iters, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
++        # Taper smoothly at the end of the stage instead of stopping early
+         return min(desired, max_affordable)
+ 
+     def update(self, iters_done, batch_elapsed_sec):
+diff --git a/steps/lbfgs_phase.py b/steps/lbfgs_phase.py
+index 61b1164..dd6882f 100644
+--- a/steps/lbfgs_phase.py
++++ b/steps/lbfgs_phase.py
+@@ -49,7 +49,7 @@ def step_lbfgs_phase(x, param, state, n_iters, rng, params):
+             "maxcor": m,
+             "ftol": 0.0,
+             "gtol": 0.0,
+-            "maxfun": max(10, int(n_iters) * 5),
++            "maxfun": max(5, int(n_iters * 1.6)),
+         },
+     )
+ 

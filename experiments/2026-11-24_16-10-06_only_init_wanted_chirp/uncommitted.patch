@@ -1,0 +1,195 @@
+diff --git a/config/active.json b/config/active.json
+index 62459f6..12266ec 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,13 +1,7 @@
+ {
+-  "pipeline": "baseline_mm",
++  "pipeline": "only_init_wanted_chirp",
+   "overrides": {
+-    "instances": ["A_1.npz", "B_1.npz", "C_1.npz", "D_1.npz"],
+-    "time_limits": [5.0]
+-  },
+-
+-  "pipeline": "baseline_mm",
+-  "overrides": {
+-    "instances": ["A_1.npz", "D_1.npz"],
+-    "time_limits": [1.0, 20.0]
++    "instances": "all",
++    "time_limits": [0.1, 3.0]
+   }
+ }
+\ No newline at end of file
+diff --git a/config/pipelines/only_init_best_random.json b/config/pipelines/only_init_best_random.json
+new file mode 100644
+index 0000000..7702fc1
+--- /dev/null
++++ b/config/pipelines/only_init_best_random.json
+@@ -0,0 +1,12 @@
++{
++  "name": "only_init_best_random",
++  "stages": [
++    {
++      "step": "init_best_random",
++      "time_share": 1.0,
++      "params": {
++        "n_samples": 128
++      }
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/only_init_spectral.json b/config/pipelines/only_init_spectral.json
+new file mode 100644
+index 0000000..3654e57
+--- /dev/null
++++ b/config/pipelines/only_init_spectral.json
+@@ -0,0 +1,10 @@
++{
++  "name": "only_init_spectral",
++  "stages": [
++    {
++      "step": "init_spectral",
++      "time_share": 1.0,
++      "params": {}
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/only_init_wanted_chirp.json b/config/pipelines/only_init_wanted_chirp.json
+new file mode 100644
+index 0000000..4ed7015
+--- /dev/null
++++ b/config/pipelines/only_init_wanted_chirp.json
+@@ -0,0 +1,10 @@
++{
++  "name": "only_init_wanted_chirp",
++  "stages": [
++    {
++      "step": "init_wanted_chirp",
++      "time_share": 1.0,
++      "params": {}
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/steps/__init__.py b/steps/__init__.py
+index 6d1efc2..65d8bbc 100644
+--- a/steps/__init__.py
++++ b/steps/__init__.py
+@@ -1,4 +1,7 @@
+ from .init_steps import step_init_x0, step_init_random
++from .init_wanted_chirp import step_init_wanted_chirp
++from .init_spectral import step_init_spectral
++from .init_best_random import step_init_best_random
+ from .cd_numba import step_cd_numba
+ from .baseline_gd import step_baseline_gd
+ from .baseline_mm import step_baseline_mm
+@@ -6,6 +9,9 @@ from .baseline_mm import step_baseline_mm
+ STEP_REGISTRY = {
+     "init_x0": step_init_x0,
+     "init_random": step_init_random,
++    "init_wanted_chirp": step_init_wanted_chirp,
++    "init_spectral": step_init_spectral,
++    "init_best_random": step_init_best_random,
+     "cd_numba": step_cd_numba,
+     "baseline_gd": step_baseline_gd,
+     "baseline_mm": step_baseline_mm,
+diff --git a/steps/init_best_random.py b/steps/init_best_random.py
+new file mode 100644
+index 0000000..90f6d79
+--- /dev/null
++++ b/steps/init_best_random.py
+@@ -0,0 +1,18 @@
++import numpy as np
++
++
++def step_init_best_random(x, param, state, n_iters, rng, params):
++    """Sample K random unit-modulus vectors and pick the one with lowest objective."""
++    n_samples = int(params.get("n_samples", 64))
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    N = param.N
++
++    phases = rng.uniform(-np.pi, np.pi, size=(N, n_samples))
++    X = np.exp(1j * phases)
++
++    AX = A @ X
++    objs = np.real(np.sum(np.conj(X) * AX, axis=0))
++
++    best_idx = int(np.argmin(objs))
++    x_best = np.ascontiguousarray(X[:, best_idx], dtype=np.complex128)
++    return x_best, state, 1, True
+\ No newline at end of file
+diff --git a/steps/init_spectral.py b/steps/init_spectral.py
+new file mode 100644
+index 0000000..09a4e67
+--- /dev/null
++++ b/steps/init_spectral.py
+@@ -0,0 +1,22 @@
++import numpy as np
++from scipy.sparse.linalg import eigsh
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def step_init_spectral(x, param, state, n_iters, rng, params):
++    """Initialize from the unit-modulus projection of A's smallest eigenvector."""
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    tol = float(params.get("tol", 1e-4))
++    maxiter = int(params.get("maxiter", 300))
++
++    try:
++        _, vecs = eigsh(A, k=1, which="SA", tol=tol, maxiter=maxiter)
++        x_new = _project_unit(vecs[:, 0])
++    except Exception:
++        x_new = np.ascontiguousarray(x, dtype=np.complex128)
++
++    return np.ascontiguousarray(x_new, dtype=np.complex128), state, 1, True
+\ No newline at end of file
+diff --git a/steps/init_wanted_chirp.py b/steps/init_wanted_chirp.py
+new file mode 100644
+index 0000000..1c9a7c1
+--- /dev/null
++++ b/steps/init_wanted_chirp.py
+@@ -0,0 +1,37 @@
++import numpy as np
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def step_init_wanted_chirp(x, param, state, n_iters, rng, params):
++    """Initialize from the phase of the wanted chirp with best gain-to-interference ratio."""
++    S = getattr(param, "S", None)
++    J = getattr(param, "J", 0)
++    if S is None or J == 0 or np.ndim(S) != 2 or S.shape[1] == 0:
++        return np.ascontiguousarray(x, dtype=np.complex128), state, 1, True
++
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    S_mat = np.ascontiguousarray(S, dtype=np.complex128)
++
++    norms = np.linalg.norm(S_mat, axis=0)
++    u = S_mat / np.where(norms > 1e-15, norms, 1.0)
++
++    # Interference energy in direction u_j: u_j^H (C C^H) u_j = u_j^H A u_j + ||S^H u_j||^2
++    quad_A = np.real(np.sum(np.conj(u) * (A @ u), axis=0))
++    wanted_overlap = np.sum(np.abs(S_mat.conj().T @ u) ** 2, axis=0)
++    interference = np.maximum(quad_A + wanted_overlap, 1e-30)
++
++    scores = (norms ** 2) / interference
++    best_idx = int(np.argmax(scores))
++    x_best = _project_unit(S_mat[:, best_idx])
++
++    # Optional phase noise jitter
++    noise_std = float(params.get("noise_std", 0.0))
++    if noise_std > 0.0:
++        jitter = np.exp(1j * rng.normal(0.0, noise_std, size=param.N))
++        x_best = _project_unit(x_best * jitter)
++
++    return np.ascontiguousarray(x_best, dtype=np.complex128), state, 1, True
+\ No newline at end of file

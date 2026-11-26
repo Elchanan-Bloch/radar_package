@@ -1,0 +1,15 @@
+diff --git a/config/active.json b/config/active.json
+index 09ea0d9..f3bea9d 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,7 +1,7 @@
+ {
+-  "pipeline": "only_init_spectral",
++  "pipeline": "only_init_best_random",
+   "overrides": {
+     "instances": "all",
+-    "time_limits": [0.1, 3.0]
++    "time_limits": [3.0]
+   }
+ }
+\ No newline at end of file

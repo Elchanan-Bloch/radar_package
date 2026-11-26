@@ -1,0 +1,82 @@
+{
+  "exp_folder": "2026-11-25_12-34-04_hybrid_v2_short",
+  "timestamp": "2026-11-25_12-34-04",
+  "git_commit": "34c3fad",
+  "git_dirty": true,
+  "config": {
+    "pipeline_name": "hybrid_v2_short",
+    "run": {
+      "instances": "all",
+      "time_limits": [
+        5.0
+      ],
+      "seeds": [
+        42
+      ]
+    },
+    "logging": {
+      "track_progress": true,
+      "log_interval_sec": 0.025,
+      "save_solutions": true,
+      "git_mode": "record"
+    },
+    "hardware": {
+      "single_thread_blas": true,
+      "cpu_core": 0
+    },
+    "pipeline": {
+      "name": "hybrid_v2_short",
+      "stages": [
+        {
+          "step": "init_wanted_chirp",
+          "time_share": 0.02,
+          "params": {}
+        },
+        {
+          "step": "bm_relaxation",
+          "time_share": 0.35,
+          "params": {
+            "rank": "auto",
+            "precision32": true
+          }
+        },
+        {
+          "step": "bm_round",
+          "time_share": 0.02,
+          "params": {
+            "mode": "best",
+            "n_dirs": 30
+          }
+        },
+        {
+          "step": "certify_optimal",
+          "time_share": 0.01,
+          "params": {
+            "max_n": 256
+          }
+        },
+        {
+          "step": "cd_numba",
+          "time_share": 0.12,
+          "params": {}
+        },
+        {
+          "step": "lbfgs_phase",
+          "time_share": 0.38,
+          "params": {
+            "precision32": true,
+            "quantum_sec": 0.45
+          }
+        },
+        {
+          "step": "lbfgs_phase",
+          "time_share": 0.1,
+          "params": {
+            "precision32": false,
+            "quantum_sec": 0.45
+          }
+        }
+      ]
+    }
+  }
+}

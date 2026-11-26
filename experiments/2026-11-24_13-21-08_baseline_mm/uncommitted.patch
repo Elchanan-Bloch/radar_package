@@ -1,0 +1,764 @@
+diff --git a/config/active.json b/config/active.json
+new file mode 100644
+index 0000000..62459f6
+--- /dev/null
++++ b/config/active.json
+@@ -0,0 +1,13 @@
++{
++  "pipeline": "baseline_mm",
++  "overrides": {
++    "instances": ["A_1.npz", "B_1.npz", "C_1.npz", "D_1.npz"],
++    "time_limits": [5.0]
++  },
++
++  "pipeline": "baseline_mm",
++  "overrides": {
++    "instances": ["A_1.npz", "D_1.npz"],
++    "time_limits": [1.0, 20.0]
++  }
++}
+\ No newline at end of file
+diff --git a/config/hardware.json b/config/hardware.json
+new file mode 100644
+index 0000000..10ba98c
+--- /dev/null
++++ b/config/hardware.json
+@@ -0,0 +1,4 @@
++{
++  "single_thread_blas": true,
++  "cpu_core": 0
++}
+\ No newline at end of file
+diff --git a/config/logging.json b/config/logging.json
+new file mode 100644
+index 0000000..7c925de
+--- /dev/null
++++ b/config/logging.json
+@@ -0,0 +1,6 @@
++{
++  "track_progress": true,
++  "log_interval_sec": 0.025,
++  "save_solutions": true,
++  "git_mode": "record"
++}
+\ No newline at end of file
+diff --git a/config/pipelines/baseline_gd.json b/config/pipelines/baseline_gd.json
+new file mode 100644
+index 0000000..32d39c7
+--- /dev/null
++++ b/config/pipelines/baseline_gd.json
+@@ -0,0 +1,10 @@
++{
++  "name": "baseline_gd",
++  "stages": [
++    {
++      "step": "baseline_gd",
++      "time_share": 1.0,
++      "params": {}
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/baseline_mm.json b/config/pipelines/baseline_mm.json
+new file mode 100644
+index 0000000..4a056e0
+--- /dev/null
++++ b/config/pipelines/baseline_mm.json
+@@ -0,0 +1,10 @@
++{
++  "name": "baseline_mm",
++  "stages": [
++    {
++      "step": "baseline_mm",
++      "time_share": 1.0,
++      "params": {}
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/cd_only.json b/config/pipelines/cd_only.json
+new file mode 100644
+index 0000000..7a5adc5
+--- /dev/null
++++ b/config/pipelines/cd_only.json
+@@ -0,0 +1,10 @@
++{
++  "name": "cd_only",
++  "stages": [
++    {
++      "step": "cd_numba",
++      "time_share": 1.0,
++      "params": {}
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/run.json b/config/run.json
+new file mode 100644
+index 0000000..19ac517
+--- /dev/null
++++ b/config/run.json
+@@ -0,0 +1,5 @@
++{
++  "instances": "all",
++  "time_limits": [5.0, 20.0],
++  "seeds": [42]
++}
+\ No newline at end of file
+diff --git a/engine/__init__.py b/engine/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/engine/config_loader.py b/engine/config_loader.py
+new file mode 100644
+index 0000000..59a0299
+--- /dev/null
++++ b/engine/config_loader.py
+@@ -0,0 +1,32 @@
++import json
++import os
++
++
++def load_experiment_config(config_dir="config"):
++    def read_json(rel_path):
++        with open(os.path.join(config_dir, rel_path), "r", encoding="utf-8") as fh:
++            return json.load(fh)
++
++    active = read_json("active.json")
++    run_cfg = read_json("run.json")
++    log_cfg = read_json("logging.json")
++    hw_cfg = read_json("hardware.json")
++    pipe_cfg = read_json(os.path.join("pipelines", f"{active['pipeline']}.json"))
++
++    # Apply overrides from active.json
++    overrides = active.get("overrides", {})
++    for key, val in overrides.items():
++        if key in run_cfg:
++            run_cfg[key] = val
++        elif key in log_cfg:
++            log_cfg[key] = val
++        elif key in hw_cfg:
++            hw_cfg[key] = val
++
++    return {
++        "pipeline_name": active["pipeline"],
++        "run": run_cfg,
++        "logging": log_cfg,
++        "hardware": hw_cfg,
++        "pipeline": pipe_cfg,
++    }
+\ No newline at end of file
+diff --git a/engine/executor.py b/engine/executor.py
+new file mode 100644
+index 0000000..f616893
+--- /dev/null
++++ b/engine/executor.py
+@@ -0,0 +1,99 @@
++import time
++import numpy as np
++from steps import STEP_REGISTRY
++from .scheduler import AdaptiveScheduler
++
++
++def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
++    t_start = time.perf_counter()
++    safety_buffer = 0.06
++    global_deadline = t_start + max_time - safety_buffer
++
++    rng = np.random.default_rng(seed)
++    x = np.ascontiguousarray(param.x0, dtype=np.complex128)
++    best_x = x.copy()
++    best_obj = float(param.objective(best_x))
++
++    global_iter = 0
++    last_log_time = -1e9
++
++    if tracker is not None:
++        tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
++        last_log_time = 0.0
++
++    stages = pipeline_cfg["stages"]
++    total_share = sum(s.get("time_share", 1.0) for s in stages)
++
++    for stage_idx, stage in enumerate(stages):
++        now = time.perf_counter()
++        global_remaining = global_deadline - now
++        if global_remaining <= 0.005:
++            break
++
++        step_name = stage["step"]
++        step_fn = STEP_REGISTRY[step_name]
++        step_params = stage.get("params", {})
++        share = stage.get("time_share", 1.0) / total_share
++        stage_budget = (max_time - safety_buffer) * share
++
++        scheduler = AdaptiveScheduler(N=param.N, stage_budget_sec=stage_budget)
++        stage_start = time.perf_counter()
++        state = None
++
++        while True:
++            now = time.perf_counter()
++            stage_elapsed = now - stage_start
++            global_remaining = (t_start + max_time) - now
++
++            n_iters = scheduler.next_batch_size(stage_elapsed, global_remaining, safety_buffer=safety_buffer)
++            if n_iters <= 0:
++                break
++
++            b_start = time.perf_counter()
++            x, state, done_iters, converged = step_fn(x, param, state, n_iters, rng, step_params)
++            b_elapsed = time.perf_counter() - b_start
++
++            scheduler.update(done_iters, b_elapsed)
++            global_iter += done_iters
++
++            elapsed_total = time.perf_counter() - t_start
++            should_log = (tracker is not None) and ((elapsed_total - last_log_time) >= log_interval_sec or converged)
++
++            if should_log or converged or stage_idx == len(stages) - 1:
++                # Evaluate objective in wrapper only when logging or checking stage result
++                if should_log or converged:
++                    cur_obj = float(param.objective(x))
++                    if cur_obj < best_obj:
++                        best_obj = cur_obj
++                        best_x = x.copy()
++                    if should_log:
++                        tracker.record_trace(
++                            stage_idx=stage_idx,
++                            step_name=step_name,
++                            iter_num=global_iter,
++                            elapsed_sec=elapsed_total,
++                            objective=cur_obj,
++                        )
++                        last_log_time = elapsed_total
++
++            if converged:
++                break
++
++        # Ensure best_x is updated at the end of every stage
++        stage_end_obj = float(param.objective(x))
++        if stage_end_obj < best_obj:
++            best_obj = stage_end_obj
++            best_x = x.copy()
++
++        if tracker is not None:
++            tracker.record_trace(
++                stage_idx=stage_idx,
++                step_name=step_name,
++                iter_num=global_iter,
++                elapsed_sec=time.perf_counter() - t_start,
++                objective=best_obj,
++            )
++            last_log_time = time.perf_counter() - t_start
++
++    total_elapsed = time.perf_counter() - t_start
++    return best_x, best_obj, total_elapsed, global_iter
+\ No newline at end of file
+diff --git a/engine/scheduler.py b/engine/scheduler.py
+new file mode 100644
+index 0000000..ed486e7
+--- /dev/null
++++ b/engine/scheduler.py
+@@ -0,0 +1,47 @@
++class AdaptiveScheduler:
++    def __init__(self, N, stage_budget_sec, target_quantum_sec=0.03):
++        self.N = N
++        self.stage_budget_sec = stage_budget_sec
++        self.target_quantum_sec = target_quantum_sec
++        self.ema_iter_time = None
++        self.total_iters = 0
++
++    def initial_batch_size(self):
++        # Conservative initial guess based on N to avoid overshooting time
++        if self.N <= 128:
++            return 25
++        elif self.N <= 1024:
++            return 5
++        else:
++            return 1
++
++    def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.06):
++        usable_global = global_remaining_sec - safety_buffer
++        usable_stage = self.stage_budget_sec - stage_elapsed_sec
++        remaining_budget = min(usable_global, usable_stage)
++
++        if remaining_budget <= 0.002:
++            return 0
++
++        if self.ema_iter_time is None:
++            return self.initial_batch_size()
++
++        # Aim for target_quantum_sec per call, capped by remaining budget
++        safe_budget = remaining_budget * 0.85
++        max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
++        if max_affordable < 1:
++            return 0
++
++        desired = max(1, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
++        return min(desired, max_affordable)
++
++    def update(self, iters_done, batch_elapsed_sec):
++        if iters_done <= 0:
++            return
++        self.total_iters += iters_done
++        measured_per_iter = batch_elapsed_sec / iters_done
++        if self.ema_iter_time is None:
++            self.ema_iter_time = measured_per_iter
++        else:
++            # Exponential moving average to adapt smoothly to runtime speed
++            self.ema_iter_time = 0.7 * self.ema_iter_time + 0.3 * measured_per_iter
+\ No newline at end of file
+diff --git a/engine/tracker.py b/engine/tracker.py
+new file mode 100644
+index 0000000..8b88de4
+--- /dev/null
++++ b/engine/tracker.py
+@@ -0,0 +1,106 @@
++import csv
++import json
++import os
++import subprocess
++from datetime import datetime
++import numpy as np
++
++
++def get_git_info():
++    try:
++        commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
++        status = subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
++        is_dirty = len(status) > 0
++        diff = ""
++        if is_dirty:
++            diff = subprocess.check_output(["git", "diff", "HEAD"], stderr=subprocess.DEVNULL).decode(errors="replace")
++        return {"commit": commit, "dirty": is_dirty, "diff": diff}
++    except Exception:
++        return {"commit": "no-git", "dirty": False, "diff": ""}
++
++
++class RunTraceCollector:
++    """In-memory trace collector for a single (instance, max_time, seed) run."""
++    def __init__(self, instance_name, max_time, seed):
++        self.instance_name = instance_name
++        self.max_time = max_time
++        self.seed = seed
++        self.rows = []
++
++    def record_trace(self, stage_idx, step_name, iter_num, elapsed_sec, objective):
++        self.rows.append((
++            self.instance_name,
++            self.max_time,
++            self.seed,
++            stage_idx,
++            step_name,
++            iter_num,
++            round(elapsed_sec, 6),
++            objective,
++        ))
++
++
++class ExperimentStorage:
++    def __init__(self, cfg, base_dir="experiments"):
++        ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
++        exp_name = cfg["pipeline"].get("name", cfg["pipeline_name"])
++        self.exp_dir = os.path.join(base_dir, f"{ts}_{exp_name}")
++        os.makedirs(self.exp_dir, exist_ok=True)
++
++        self.git_info = get_git_info()
++        if self.git_info["dirty"] and self.git_info["diff"]:
++            with open(os.path.join(self.exp_dir, "uncommitted.patch"), "w", encoding="utf-8") as fh:
++                fh.write(self.git_info["diff"])
++
++        meta = {
++            "timestamp": ts,
++            "git_commit": self.git_info["commit"],
++            "git_dirty": self.git_info["dirty"],
++            "config": cfg,
++        }
++        with open(os.path.join(self.exp_dir, "meta.json"), "w", encoding="utf-8") as fh:
++            json.dump(meta, fh, indent=2)
++
++        self.summary_rows = []
++        self.trace_rows = []
++        self.solutions = {}
++
++    def add_run_result(self, instance_name, kind, N, max_time, seed, status, elapsed, init_obj, final_obj, total_iters, collector, x_final):
++        self.summary_rows.append({
++            "instance": instance_name,
++            "kind": kind,
++            "N": N,
++            "max_time": max_time,
++            "seed": seed,
++            "status": status,
++            "elapsed_sec": round(elapsed, 4),
++            "initial_objective": init_obj,
++            "final_objective": final_obj,
++            "total_iters": total_iters,
++        })
++        if collector is not None:
++            self.trace_rows.extend(collector.rows)
++        if x_final is not None:
++            key = f"{instance_name.replace('.npz', '')}_t{int(max_time)}_s{seed}"
++            self.solutions[key] = x_final
++
++    def flush(self):
++        # Save summary.csv
++        if self.summary_rows:
++            summary_path = os.path.join(self.exp_dir, "summary.csv")
++            with open(summary_path, "w", newline="", encoding="utf-8") as fh:
++                writer = csv.DictWriter(fh, fieldnames=list(self.summary_rows[0].keys()))
++                writer.writeheader()
++                writer.writerows(self.summary_rows)
++
++        # Save traces.csv (can also be loaded directly by pandas.read_csv)
++        if self.trace_rows:
++            traces_path = os.path.join(self.exp_dir, "traces.csv")
++            with open(traces_path, "w", newline="", encoding="utf-8") as fh:
++                writer = csv.writer(fh)
++                writer.writerow(["instance", "max_time", "seed", "stage_idx", "step", "iter", "time_sec", "objective"])
++                writer.writerows(self.trace_rows)
++
++        # Save solutions.npz
++        if self.solutions:
++            np.savez_compressed(os.path.join(self.exp_dir, "solutions.npz"), **self.solutions)
+\ No newline at end of file
+diff --git a/run_exp.py b/run_exp.py
+new file mode 100644
+index 0000000..aabe49e
+--- /dev/null
++++ b/run_exp.py
+@@ -0,0 +1,78 @@
++import os
++
++# Enforce single-threaded BLAS before importing numpy
++for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
++    os.environ[var] = "1"
++
++import glob
++import problem
++from engine.config_loader import load_experiment_config
++from engine.executor import execute_pipeline
++from engine.tracker import ExperimentStorage, RunTraceCollector
++
++
++def resolve_instances(inst_cfg, public_dir="public"):
++    all_files = sorted(glob.glob(os.path.join(public_dir, "*.npz")))
++    if inst_cfg == "all":
++        return all_files
++    return [os.path.join(public_dir, name) for name in inst_cfg]
++
++
++def main():
++    cfg = load_experiment_config("config")
++    run_cfg = cfg["run"]
++    log_cfg = cfg["logging"]
++
++    files = resolve_instances(run_cfg["instances"])
++    storage = ExperimentStorage(cfg)
++    print(f"Experiment directory: {storage.exp_dir}")
++    print(f"Git commit: {storage.git_info['commit']} (dirty={storage.git_info['dirty']})\n")
++
++    header = f"{'instance':10s} {'max_t':>6s} {'seed':>5s} {'status':>6s} {'time':>7s} {'iters':>7s} {'objective':>16s}"
++    print(header)
++    print("-" * len(header))
++
++    # Load each instance ONCE across all time limits and seeds
++    for path in files:
++        name = os.path.basename(path)
++        param = problem.load(path)
++        init_obj = float(param.objective(param.x0))
++
++        for max_t in run_cfg["time_limits"]:
++            for seed in run_cfg["seeds"]:
++                collector = RunTraceCollector(name, max_t, seed) if log_cfg["track_progress"] else None
++                best_x, best_obj, elapsed, total_iters = execute_pipeline(
++                    param=param,
++                    max_time=max_t,
++                    pipeline_cfg=cfg["pipeline"],
++                    seed=seed,
++                    tracker=collector,
++                    log_interval_sec=log_cfg["log_interval_sec"],
++                )
++                x_proj = problem.project(best_x, param)
++                final_obj = float(problem.objective(x_proj, param))
++                status = "ok" if elapsed <= max_t else "late"
++
++                print(f"{name:10s} {max_t:6.1f} {seed:5d} {status:>6s} {elapsed:7.3f} {total_iters:7d} {final_obj:16.10g}")
++
++                storage.add_run_result(
++                    instance_name=name,
++                    kind=param.kind,
++                    N=param.N,
++                    max_time=max_t,
++                    seed=seed,
++                    status=status,
++                    elapsed=elapsed,
++                    init_obj=init_obj,
++                    final_obj=final_obj,
++                    total_iters=total_iters,
++                    collector=collector,
++                    x_final=x_proj if log_cfg["save_solutions"] else None,
++                )
++
++    storage.flush()
++    print(f"\nSaved results to {storage.exp_dir}")
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/solver.py b/solver.py
+new file mode 100644
+index 0000000..8f47570
+--- /dev/null
++++ b/solver.py
+@@ -0,0 +1,15 @@
++from engine.config_loader import load_experiment_config
++from engine.executor import execute_pipeline
++
++_CFG = load_experiment_config("config")
++
++
++def solver(param, max_time):
++    best_x, _, _, _ = execute_pipeline(
++        param=param,
++        max_time=max_time,
++        pipeline_cfg=_CFG["pipeline"],
++        seed=42,
++        tracker=None,
++    )
++    return best_x
+\ No newline at end of file
+diff --git a/steps/__init__.py b/steps/__init__.py
+new file mode 100644
+index 0000000..6d1efc2
+--- /dev/null
++++ b/steps/__init__.py
+@@ -0,0 +1,12 @@
++from .init_steps import step_init_x0, step_init_random
++from .cd_numba import step_cd_numba
++from .baseline_gd import step_baseline_gd
++from .baseline_mm import step_baseline_mm
++
++STEP_REGISTRY = {
++    "init_x0": step_init_x0,
++    "init_random": step_init_random,
++    "cd_numba": step_cd_numba,
++    "baseline_gd": step_baseline_gd,
++    "baseline_mm": step_baseline_mm,
++}
+\ No newline at end of file
+diff --git a/steps/baseline_gd.py b/steps/baseline_gd.py
+new file mode 100644
+index 0000000..f748f38
+--- /dev/null
++++ b/steps/baseline_gd.py
+@@ -0,0 +1,66 @@
++import numpy as np
++
++
++def _eval_obj(A, x, N):
++    return float(np.real(np.vdot(x, A @ x))) / N
++
++
++def step_baseline_gd(x, param, state, n_iters, rng, params):
++    """Perform n_iters steps of phase Gradient Descent with Armijo backtracking."""
++    if state is None:
++        A = np.ascontiguousarray(param.A, dtype=np.complex128)
++        N = param.N
++        theta = np.angle(x).astype(np.float64)
++        x_cur = np.exp(1j * theta)
++        state = {
++            "A": A,
++            "N": N,
++            "theta": theta,
++            "f_curr": _eval_obj(A, x_cur, N),
++            "alpha": float(N),
++        }
++
++    A = state["A"]
++    N = state["N"]
++    theta = state["theta"]
++    f_curr = state["f_curr"]
++    alpha = state["alpha"]
++    x_cur = np.exp(1j * theta)
++
++    beta = params.get("beta", 0.5)
++    c1 = params.get("c1", 1e-4)
++
++    for i in range(n_iters):
++        Ax = A @ x_cur
++        grad = (2.0 / N) * np.imag(np.conj(x_cur) * Ax)
++        grad_norm_sq = float(np.dot(grad, grad))
++
++        if grad_norm_sq < 1e-24:
++            state["theta"] = theta
++            state["f_curr"] = f_curr
++            state["alpha"] = alpha
++            return x_cur, state, i + 1, True
++
++        alpha *= 1.5
++        while alpha > 1e-15:
++            theta_next = theta - alpha * grad
++            x_next = np.exp(1j * theta_next)
++            f_next = _eval_obj(A, x_next, N)
++            if f_next <= f_curr - c1 * alpha * grad_norm_sq:
++                break
++            alpha *= beta
++
++        if alpha <= 1e-15:
++            state["theta"] = theta
++            state["f_curr"] = f_curr
++            state["alpha"] = alpha
++            return x_cur, state, i + 1, True
++
++        theta = theta_next
++        x_cur = x_next
++        f_curr = f_next
++
++    state["theta"] = theta
++    state["f_curr"] = f_curr
++    state["alpha"] = alpha
++    return x_cur, state, n_iters, False
+\ No newline at end of file
+diff --git a/steps/baseline_mm.py b/steps/baseline_mm.py
+new file mode 100644
+index 0000000..a9857d7
+--- /dev/null
++++ b/steps/baseline_mm.py
+@@ -0,0 +1,31 @@
++import numpy as np
++from scipy.sparse.linalg import eigsh
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def step_baseline_mm(x, param, state, n_iters, rng, params):
++    """Perform n_iters steps of the MM / Power Method baseline."""
++    if state is None:
++        A = np.ascontiguousarray(param.A, dtype=np.complex128)
++        lam_max = float(eigsh(A, k=1, which="LA", return_eigenvectors=False, tol=1e-6)[0])
++        lam_max = lam_max * (1.0 + 1e-6) + 1e-12
++        state = {
++            "A": A,
++            "lam_max": lam_max,
++        }
++
++    A = state["A"]
++    lam_max = state["lam_max"]
++    x_cur = np.ascontiguousarray(x, dtype=np.complex128)
++
++    for i in range(n_iters):
++        x_next = _project_unit(lam_max * x_cur - (A @ x_cur))
++        if np.max(np.abs(x_next - x_cur)) < 1e-12:
++            return x_next, state, i + 1, True
++        x_cur = x_next
++
++    return x_cur, state, n_iters, False
+\ No newline at end of file
+diff --git a/steps/cd_numba.py b/steps/cd_numba.py
+new file mode 100644
+index 0000000..445f4d0
+--- /dev/null
++++ b/steps/cd_numba.py
+@@ -0,0 +1,78 @@
++import numpy as np
++from numba import njit
++
++
++@njit(fastmath=True)
++def _cd_numba_sweeps(A, diag_A, x, y, n_sweeps, rng_state):
++    N = len(x)
++    order = np.arange(N)
++
++    for s in range(n_sweeps):
++        max_change = 0.0
++
++        # Fisher-Yates shuffle in-place
++        for i in range(N - 1, 0, -1):
++            rng_state = (rng_state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
++            j = rng_state % (i + 1)
++            order[i], order[j] = order[j], order[i]
++
++        for idx in range(N):
++            n = order[idx]
++            x_old = x[n]
++            b_n = y[n] - diag_A[n] * x_old
++            mag = abs(b_n)
++
++            if mag > 1e-15:
++                x_new = -b_n / mag
++            else:
++                x_new = x_old
++
++            diff = x_new - x_old
++            if diff != 0j:
++                x[n] = x_new
++                row_n = A[n]
++                for k in range(N):
++                    y[k] += diff * np.conj(row_n[k])
++
++                change = abs(diff)
++                if change > max_change:
++                    max_change = change
++
++        if max_change < 1e-10:
++            return rng_state, s + 1, True
++
++    return rng_state, n_sweeps, False
++
++
++# Warm-up compilation at import time (not counted in solver runtime)
++_dA = np.eye(2, dtype=np.complex128)
++_dd = np.ones(2, dtype=np.complex128)
++_dx = np.ones(2, dtype=np.complex128)
++_dy = np.ones(2, dtype=np.complex128)
++_cd_numba_sweeps(_dA, _dd, _dx, _dy, 1, 42)
++
++
++def step_cd_numba(x, param, state, n_iters, rng, params):
++    """Perform n_iters full sweeps of Coordinate Descent using Numba."""
++    if state is None:
++        A = np.ascontiguousarray(param.A, dtype=np.complex128)
++        state = {
++            "A": A,
++            "diag_A": np.diag(A).copy(),
++            "y": A @ x,
++            "rng_state": int(rng.integers(1, 2**62)),
++            "batches_run": 0,
++        }
++
++    x = np.ascontiguousarray(x, dtype=np.complex128).copy()
++    rng_state, done_iters, converged = _cd_numba_sweeps(
++        state["A"], state["diag_A"], x, state["y"], n_iters, state["rng_state"]
++    )
++    state["rng_state"] = rng_state
++    state["batches_run"] += 1
++
++    # Refresh y periodically to prevent floating-point drift
++    if state["batches_run"] % 10 == 0:
++        state["y"] = state["A"] @ x
++
++    return x, state, done_iters, converged
+\ No newline at end of file
+diff --git a/steps/init_steps.py b/steps/init_steps.py
+new file mode 100644
+index 0000000..495068d
+--- /dev/null
++++ b/steps/init_steps.py
+@@ -0,0 +1,13 @@
++import numpy as np
++
++
++def step_init_x0(x, param, state, n_iters, rng, params):
++    """Start from the problem's default starting point x0."""
++    return np.ascontiguousarray(param.x0, dtype=np.complex128), state, 1, True
++
++
++def step_init_random(x, param, state, n_iters, rng, params):
++    """Start from uniformly distributed random phases."""
++    phases = rng.uniform(-np.pi, np.pi, size=param.N)
++    x_new = np.exp(1j * phases).astype(np.complex128)
++    return x_new, state, 1, True
+\ No newline at end of file

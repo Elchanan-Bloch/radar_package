@@ -1,0 +1,37 @@
+{
+  "timestamp": "2026-11-24_16-21-25",
+  "git_commit": "34c3fad",
+  "git_dirty": true,
+  "config": {
+    "pipeline_name": "only_init_wanted_chirp",
+    "run": {
+      "instances": "all",
+      "time_limits": [
+        3.0
+      ],
+      "seeds": [
+        42
+      ]
+    },
+    "logging": {
+      "track_progress": true,
+      "log_interval_sec": 0.025,
+      "save_solutions": true,
+      "git_mode": "record"
+    },
+    "hardware": {
+      "single_thread_blas": true,
+      "cpu_core": 0
+    },
+    "pipeline": {
+      "name": "only_init_wanted_chirp",
+      "stages": [
+        {
+          "step": "init_wanted_chirp",
+          "time_share": 1.0,
+          "params": {}
+        }
+      ]
+    }
+  }
+}

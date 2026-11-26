@@ -1,0 +1,42 @@
+{
+  "timestamp": "2026-11-24_13-17-45",
+  "git_commit": "dbc193d",
+  "git_dirty": true,
+  "config": {
+    "pipeline_name": "baseline_gd",
+    "run": {
+      "instances": [
+        "A_1.npz",
+        "B_1.npz",
+        "C_1.npz",
+        "D_1.npz"
+      ],
+      "time_limits": [
+        5.0
+      ],
+      "seeds": [
+        42
+      ]
+    },
+    "logging": {
+      "track_progress": true,
+      "log_interval_sec": 0.025,
+      "save_solutions": true,
+      "git_mode": "record"
+    },
+    "hardware": {
+      "single_thread_blas": true,
+      "cpu_core": 0
+    },
+    "pipeline": {
+      "name": "baseline_gd",
+      "stages": [
+        {
+          "step": "baseline_gd",
+          "time_share": 1.0,
+          "params": {}
+        }
+      ]
+    }
+  }
+}

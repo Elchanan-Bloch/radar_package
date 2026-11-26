@@ -1,0 +1,1207 @@
+diff --git a/analysis/loader.py b/analysis/loader.py
+new file mode 100644
+index 0000000..b54d4fb
+--- /dev/null
++++ b/analysis/loader.py
+@@ -0,0 +1,104 @@
++import glob
++import json
++import os
++import pandas as pd
++
++
++def resolve_experiment_dirs(exp_args=None, base_dir="experiments"):
++    """
++    If exp_args is provided, resolve each item (either full path or folder name under base_dir).
++    If exp_args is None/empty, automatically pick the latest run for each distinct pipeline name.
++    """
++    all_dirs = sorted([d for d in glob.glob(os.path.join(base_dir, "*")) if os.path.isdir(d)])
++    if exp_args:
++        resolved = []
++        for item in exp_args:
++            if os.path.isdir(item):
++                resolved.append(item)
++            else:
++                candidate = os.path.join(base_dir, item)
++                if os.path.isdir(candidate):
++                    resolved.append(candidate)
++                else:
++                    # Match by suffix / pipeline name (pick latest matching)
++                    matches = [d for d in all_dirs if item in os.path.basename(d)]
++                    if matches:
++                        resolved.append(matches[-1])
++                    else:
++                        raise FileNotFoundError(f"Experiment not found: {item}")
++        return resolved
++
++    # Auto-select the latest run per pipeline name
++    latest_by_name = {}
++    for d in all_dirs:
++        meta_path = os.path.join(d, "meta.json")
++        if not os.path.exists(meta_path):
++            continue
++        with open(meta_path, "r", encoding="utf-8") as fh:
++            meta = json.load(fh)
++        pipe_name = meta.get("config", {}).get("pipeline", {}).get("name") or meta.get("config", {}).get("pipeline_name", os.path.basename(d))
++        latest_by_name[pipe_name] = d
++
++    return list(latest_by_name.values())
++
++
++def load_experiments(exp_args=None, base_dir="experiments"):
++    """Load summary and trace DataFrames for a list of experiment directories."""
++    dirs = resolve_experiment_dirs(exp_args, base_dir=base_dir)
++    experiments = []
++
++    for d in dirs:
++        meta_path = os.path.join(d, "meta.json")
++        sum_path = os.path.join(d, "summary.csv")
++        trc_path = os.path.join(d, "traces.csv")
++
++        if not os.path.exists(sum_path):
++            continue
++
++        with open(meta_path, "r", encoding="utf-8") as fh:
++            meta = json.load(fh)
++
++        pipe_name = meta.get("config", {}).get("pipeline", {}).get("name") or os.path.basename(d)
++        label = f"{pipe_name} ({meta.get('git_commit', '')})"
++
++        df_sum = pd.read_csv(sum_path)
++        df_trc = pd.read_csv(trc_path) if os.path.exists(trc_path) else pd.DataFrame()
++
++        experiments.append({
++            "dir": d,
++            "folder": os.path.basename(d),
++            "name": pipe_name,
++            "label": label,
++            "meta": meta,
++            "summary": df_sum,
++            "traces": df_trc,
++        })
++
++    return experiments
++
++
++def compute_reference_minima(experiments, base_dir="experiments", eps=1e-5):
++    """
++    Scan all available experiments to find the lowest objective ever reached per instance,
++    then subtract a tiny epsilon so log10(f(t) - f_ref) is well-defined and never hits log(0).
++    """
++    all_dirs = [d for d in glob.glob(os.path.join(base_dir, "*")) if os.path.isdir(d)]
++    min_by_inst = {}
++
++    for d in all_dirs:
++        sum_path = os.path.join(d, "summary.csv")
++        if os.path.exists(sum_path):
++            df = pd.read_csv(sum_path)
++            for inst, grp in df.groupby("instance"):
++                val = float(grp["final_objective"].min())
++                if inst not in min_by_inst or val < min_by_inst[inst]:
++                    min_by_inst[inst] = val
++
++    # Also check currently loaded experiments
++    for exp in experiments:
++        for inst, grp in exp["summary"].groupby("instance"):
++            val = float(grp["final_objective"].min())
++            if inst not in min_by_inst or val < min_by_inst[inst]:
++                min_by_inst[inst] = val
++
++    return {inst: val - eps for inst, val in min_by_inst.items()}
+\ No newline at end of file
+diff --git a/analysis/plot_convergence.py b/analysis/plot_convergence.py
+new file mode 100644
+index 0000000..a678c69
+--- /dev/null
++++ b/analysis/plot_convergence.py
+@@ -0,0 +1,107 @@
++import argparse
++import os
++import sys
++import numpy as np
++import matplotlib.pyplot as plt
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++from analysis.loader import load_experiments, compute_reference_minima
++
++
++def plot_instance_ax(ax, experiments, instance_name, max_time, f_ref, seed=42):
++    multi_algo = len(experiments) > 1
++    cmap = plt.get_cmap("tab10")
++
++    for idx, exp in enumerate(experiments):
++        df = exp["traces"]
++        if df.empty:
++            continue
++        sub = df[(df["instance"] == instance_name) & (np.isclose(df["max_time"], max_time)) & (df["seed"] == seed)].copy()
++        if sub.empty:
++            continue
++
++        # Enforce monotone best-so-far envelope for clean visual comparison
++        sub["best_obj"] = sub["objective"].cummin()
++        y_vals = np.maximum(sub["best_obj"].values - f_ref, 1e-7)
++        t_vals = sub["time_sec"].values
++
++        if multi_algo:
++            color = cmap(idx % 10)
++            ax.plot(t_vals, y_vals, label=exp["name"], color=color, linewidth=1.8)
++            # Mark stage transitions with dots
++            stage_changes = sub[sub["stage_idx"].diff().fillna(0) != 0]
++            if not stage_changes.empty:
++                sy = np.maximum(stage_changes["best_obj"].values - f_ref, 1e-7)
++                ax.scatter(stage_changes["time_sec"].values, sy, color=color, s=28, zorder=5)
++        else:
++            # Single algorithm: color segments by active step name
++            steps_seen = {}
++            for i in range(len(sub) - 1):
++                st_name = str(sub.iloc[i + 1]["step"])
++                if st_name not in steps_seen:
++                    steps_seen[st_name] = cmap(len(steps_seen) % 10)
++                lbl = st_name if st_name not in ax.get_legend_handles_labels()[1] else None
++                ax.plot(t_vals[i:i + 2], y_vals[i:i + 2], color=steps_seen[st_name], label=lbl, linewidth=2.0)
++
++    ax.set_yscale("log")
++    ax.set_title(f"{instance_name} (T={max_time:g}s, ref={f_ref + 1e-5:.5g})", fontsize=10)
++    ax.set_xlabel("Time (s)", fontsize=9)
++    ax.set_ylabel("f(t) - f_ref (log)", fontsize=9)
++    ax.grid(True, which="both", linestyle="--", alpha=0.4)
++    ax.legend(fontsize=8, loc="upper right")
++
++
++def main():
++    ap = argparse.ArgumentParser(description="Plot objective convergence over time on log-gap scale.")
++    ap.add_argument("exps", nargs="*", help="Experiment folder names or pipeline names (default: latest of each)")
++    ap.add_argument("--instance", help="Specific instance e.g. B_1.npz (default: plot all in grid)")
++    ap.add_argument("--time", type=float, default=5.0, help="Target max_time budget to plot (default: 5.0)")
++    ap.add_argument("--seed", type=int, default=42, help="Seed to filter (default: 42)")
++    ap.add_argument("--out", default="analysis/out", help="Output directory for figures")
++    args = ap.parse_args()
++
++    os.makedirs(args.out, exist_ok=True)
++    experiments = load_experiments(args.exps)
++    if not experiments:
++        print("No experiments found.")
++        return
++
++    ref_minima = compute_reference_minima(experiments)
++
++    if args.instance:
++        insts = [args.instance if args.instance.endswith(".npz") else f"{args.instance}.npz"]
++        fig, ax = plt.subplots(figsize=(8, 5))
++        plot_instance_ax(ax, experiments, insts[0], args.time, ref_minima.get(insts[0], 0.0), seed=args.seed)
++        fig.tight_layout()
++        out_path = os.path.join(args.out, f"conv_{insts[0].replace('.npz', '')}_t{int(args.time)}.png")
++        fig.savefig(out_path, dpi=140)
++        print(f"Saved figure to {out_path}")
++        plt.show()
++    else:
++        # Collect all unique instances across loaded experiments
++        inst_set = set()
++        for exp in experiments:
++            inst_set.update(exp["summary"]["instance"].unique())
++        insts = sorted(inst_set)
++
++        n_inst = len(insts)
++        ncols = 3
++        nrows = int(np.ceil(n_inst / ncols))
++        fig, axes = plt.subplots(nrows, ncols, figsize=(5 * ncols, 3.8 * nrows))
++        axes = np.atleast_1d(axes).flatten()
++
++        for i, inst in enumerate(insts):
++            plot_instance_ax(axes[i], experiments, inst, args.time, ref_minima.get(inst, 0.0), seed=args.seed)
++        for j in range(n_inst, len(axes)):
++            axes[j].axis("off")
++
++        fig.suptitle(f"Convergence Comparison (Budget = {args.time:g}s)", fontsize=13, y=1.01)
++        fig.tight_layout()
++        out_path = os.path.join(args.out, f"conv_all_t{int(args.time)}.png")
++        fig.savefig(out_path, dpi=140, bbox_inches="tight")
++        print(f"Saved grid figure to {out_path}")
++        plt.show()
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/analysis/plot_relative_scores.py b/analysis/plot_relative_scores.py
+new file mode 100644
+index 0000000..3b77b08
+--- /dev/null
++++ b/analysis/plot_relative_scores.py
+@@ -0,0 +1,121 @@
++import argparse
++import os
++import sys
++import numpy as np
++import pandas as pd
++import matplotlib.pyplot as plt
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++from analysis.loader import load_experiments
++
++
++def compute_relative_improvement(f_algo, f_base):
++    """Percentage improvement over baseline (positive = better / lower objective)."""
++    denom = max(abs(f_base), 1e-12)
++    return ((f_base - f_algo) / denom) * 100.0
++
++
++def main():
++    ap = argparse.ArgumentParser(description="Plot relative performance scores against a reference baseline.")
++    ap.add_argument("exps", nargs="*", help="Experiments to compare (default: latest of each)")
++    ap.add_argument("--baseline", default="baseline_gd", help="Pipeline name to use as 0% reference (default: baseline_gd)")
++    ap.add_argument("--time", type=float, default=5.0, help="Target max_time budget (default: 5.0)")
++    ap.add_argument("--out", default="analysis/out", help="Output directory")
++    args = ap.parse_args()
++
++    os.makedirs(args.out, exist_ok=True)
++    experiments = load_experiments(args.exps)
++
++    # Locate baseline run
++    base_exp = next((e for e in experiments if e["name"] == args.baseline), None)
++    if base_exp is None:
++        base_list = load_experiments([args.baseline])
++        base_exp = base_list[0] if base_list else None
++    if base_exp is None:
++        print(f"Baseline '{args.baseline}' not found in experiments.")
++        return
++
++    df_base = base_exp["summary"]
++    df_base = df_base[np.isclose(df_base["max_time"], args.time)].groupby("instance")["final_objective"].mean()
++
++    records = []
++    for exp in experiments:
++        if exp["name"] == args.baseline:
++            continue
++        df = exp["summary"]
++        sub = df[np.isclose(df["max_time"], args.time)]
++        if sub.empty:
++            continue
++        for (inst, kind), grp in sub.groupby(["instance", "kind"]):
++            if inst not in df_base:
++                continue
++            f_algo = float(grp["final_objective"].mean())
++            f_b = float(df_base[inst])
++            imp = compute_relative_improvement(f_algo, f_b)
++            records.append({
++                "algorithm": exp["name"],
++                "instance": inst.replace(".npz", ""),
++                "kind": kind,
++                "improvement_pct": imp,
++            })
++
++    if not records:
++        print("No matching runs found to compare against baseline.")
++        return
++
++    res_df = pd.DataFrame(records)
++    algos = res_df["algorithm"].unique()
++    insts = sorted(res_df["instance"].unique())
++
++    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8.5))
++
++    # --- Panel 1: Per-instance grouped bar chart
++    x = np.arange(len(insts))
++    width = 0.8 / max(1, len(algos))
++    for i, algo in enumerate(algos):
++        sub = res_df[res_df["algorithm"] == algo].set_index("instance")
++        vals = [sub.loc[inst, "improvement_pct"] if inst in sub.index else 0.0 for inst in insts]
++        ax1.bar(x + (i - len(algos) / 2 + 0.5) * width, vals, width=width, label=algo)
++
++    ax1.axhline(0, color="black", linewidth=1.0)
++    ax1.set_xticks(x)
++    ax1.set_xticklabels(insts, rotation=25)
++    ax1.set_ylabel(f"Improvement vs {args.baseline} (%)")
++    ax1.set_title(f"Per-Instance Relative Improvement (Budget = {args.time:g}s, higher is better)")
++    ax1.grid(True, axis="y", linestyle="--", alpha=0.4)
++    ax1.legend()
++
++    # --- Panel 2: Aggregated by Type (A, B, C, D) + Overall Mean
++    kinds = sorted(res_df["kind"].unique()) + ["OVERALL"]
++    xk = np.arange(len(kinds))
++    for i, algo in enumerate(algos):
++        sub = res_df[res_df["algorithm"] == algo]
++        vals = []
++        for k in kinds:
++            if k == "OVERALL":
++                vals.append(float(sub["improvement_pct"].mean()))
++            else:
++                k_sub = sub[sub["kind"] == k]
++                vals.append(float(k_sub["improvement_pct"].mean()) if not k_sub.empty else 0.0)
++        bars = ax2.bar(xk + (i - len(algos) / 2 + 0.5) * width, vals, width=width, label=algo)
++        for bar, v in zip(bars, vals):
++            ax2.text(bar.get_x() + bar.get_width() / 2, v + (0.8 if v >= 0 else -2.2),
++                     f"{v:.1f}%", ha="center", va="bottom", fontsize=8)
++
++    ax2.axhline(0, color="black", linewidth=1.0)
++    ax2.set_xticks(xk)
++    ax2.set_xticklabels(kinds)
++    ax2.set_ylabel(f"Mean Improvement vs {args.baseline} (%)")
++    ax2.set_title(f"Summary by Instance Type & Overall (Budget = {args.time:g}s)")
++    ax2.grid(True, axis="y", linestyle="--", alpha=0.4)
++    ax2.legend()
++
++    fig.tight_layout()
++    out_path = os.path.join(args.out, f"relative_scores_t{int(args.time)}.png")
++    fig.savefig(out_path, dpi=140)
++    print(f"Saved relative scores figure to {out_path}")
++    plt.show()
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/baseline_GD_solver.py b/baseline_GD_solver.py
+deleted file mode 100644
+index cf36215..0000000
+--- a/baseline_GD_solver.py
++++ /dev/null
+@@ -1,53 +0,0 @@
+-import time
+-import numpy as np
+-from problem import objective
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = param.x0.copy()               # the starting point (works fine now!)
+-    theta = np.angle(x)               # extract initial phases
+-    A = param.A
+-    N = param.N
+-
+-    f_curr = objective(x, param)
+-
+-    # Start with step size proportional to N because gradient scales as 1/N
+-    alpha = float(N)
+-    beta = 0.5
+-    c = 1e-4
+-
+-    # Run iterations until time limit (leaving a 0.05s safety buffer)
+-    while (time.perf_counter() - start) < (max_time - 0.05):
+-        # Compute gradient of f(exp(i * theta)) with respect to theta
+-        Ax = A @ x
+-        grad = (2.0 / N) * np.imag(np.conj(x) * Ax)
+-        grad_norm_sq = float(np.dot(grad, grad))
+-
+-        if grad_norm_sq < 1e-24:
+-            break
+-
+-        # Try increasing step size slightly from previous iteration
+-        alpha *= 1.5
+-
+-        # Backtracking line search (Armijo condition)
+-        while alpha > 1e-15:
+-            if (time.perf_counter() - start) >= (max_time - 0.05):
+-                return x
+-
+-            theta_next = theta - alpha * grad
+-            x_next = np.exp(1j * theta_next)
+-            f_next = objective(x_next, param)
+-
+-            if f_next <= f_curr - c * alpha * grad_norm_sq:
+-                break
+-            alpha *= beta
+-
+-        if alpha <= 1e-15:
+-            break
+-
+-        theta = theta_next
+-        x = x_next
+-        f_curr = f_next
+-
+-    return x
+\ No newline at end of file
+diff --git a/baseline_power_solver.py b/baseline_power_solver.py
+deleted file mode 100644
+index 4397c73..0000000
+--- a/baseline_power_solver.py
++++ /dev/null
+@@ -1,35 +0,0 @@
+-import time
+-import numpy as np
+-from scipy.linalg import eigh
+-from scipy.sparse.linalg import eigsh
+-from problem import project
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = param.x0.copy()  # the starting point
+-    A = param.A
+-    N = param.N
+-
+-    # Find the largest eigenvalue of A
+-    if N <= 256:
+-        lam = eigh(A, eigvals_only=True, subset_by_index=[N - 1, N - 1])[0]
+-    else:
+-        lam = eigsh(A, k=1, which='LA', return_eigenvectors=False)[0]
+-
+-    # Small safety margin to ensure (lam * I - A) is positive semidefinite
+-    lam = float(np.real(lam)) * 1.001
+-
+-    # Run iterations until time limit (leaving a 0.05s safety buffer)
+-    while (time.perf_counter() - start) < (max_time - 0.05):
+-        y = lam * x - (A @ x)
+-        x_next = project(y, param)
+-
+-        # Stop early if converged
+-        if np.max(np.abs(x_next - x)) < 1e-10:
+-            x = x_next
+-            break
+-
+-        x = x_next
+-
+-    return x
+\ No newline at end of file
+diff --git a/config/active.json b/config/active.json
+index 09ea0d9..6030924 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,7 +1,7 @@
+ {
+-  "pipeline": "only_init_spectral",
++  "pipeline": "hybrid_v2_short",
+   "overrides": {
+     "instances": "all",
+-    "time_limits": [0.1, 3.0]
++    "time_limits": [5.0]
+   }
+ }
+\ No newline at end of file
+diff --git a/config/pipelines/hybrid_v2_long.json b/config/pipelines/hybrid_v2_long.json
+new file mode 100644
+index 0000000..dada4a3
+--- /dev/null
++++ b/config/pipelines/hybrid_v2_long.json
+@@ -0,0 +1,13 @@
++{
++  "name": "hybrid_v2_long",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.01, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.35, "params": { "rank": 4, "precision32": true } },
++    { "step": "bm_relaxation", "time_share": 0.20, "params": { "rank": 2, "from_shared_V": true, "precision32": true } },
++    { "step": "bm_round", "time_share": 0.01, "params": { "mode": "principal" } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "cd_numba", "time_share": 0.07, "params": {} },
++    { "step": "lbfgs_phase", "time_share": 0.27, "params": { "precision32": true, "quantum_sec": 0.8 } },
++    { "step": "lbfgs_phase", "time_share": 0.08, "params": { "precision32": false, "quantum_sec": 0.8 } }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/hybrid_v2_short.json b/config/pipelines/hybrid_v2_short.json
+new file mode 100644
+index 0000000..142c2ac
+--- /dev/null
++++ b/config/pipelines/hybrid_v2_short.json
+@@ -0,0 +1,12 @@
++{
++  "name": "hybrid_v2_short",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.02, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.35, "params": { "rank": "auto", "precision32": true } },
++    { "step": "bm_round", "time_share": 0.02, "params": { "mode": "best", "n_dirs": 30 } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "cd_numba", "time_share": 0.12, "params": {} },
++    { "step": "lbfgs_phase", "time_share": 0.38, "params": { "precision32": true, "quantum_sec": 0.45 } },
++    { "step": "lbfgs_phase", "time_share": 0.10, "params": { "precision32": false, "quantum_sec": 0.45 } }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/partner_long.json b/config/pipelines/partner_long.json
+new file mode 100644
+index 0000000..481faff
+--- /dev/null
++++ b/config/pipelines/partner_long.json
+@@ -0,0 +1,12 @@
++{
++  "name": "partner_long",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.01, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.45, "params": { "rank": 4, "precision32": true } },
++    { "step": "bm_relaxation", "time_share": 0.25, "params": { "rank": 2, "from_shared_V": true, "precision32": true } },
++    { "step": "bm_round", "time_share": 0.01, "params": { "mode": "principal" } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "lbfgs_phase", "time_share": 0.20, "params": { "precision32": true } },
++    { "step": "lbfgs_phase", "time_share": 0.07, "params": { "precision32": false } }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/partner_short.json b/config/pipelines/partner_short.json
+new file mode 100644
+index 0000000..708f19d
+--- /dev/null
++++ b/config/pipelines/partner_short.json
+@@ -0,0 +1,11 @@
++{
++  "name": "partner_short",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.02, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.55, "params": { "rank": "auto", "precision32": true } },
++    { "step": "bm_round", "time_share": 0.02, "params": { "mode": "best", "n_dirs": 30 } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "lbfgs_phase", "time_share": 0.32, "params": { "precision32": true } },
++    { "step": "lbfgs_phase", "time_share": 0.08, "params": { "precision32": false } }
++  ]
++}
+\ No newline at end of file
+diff --git a/coordinate_descent_solver.py b/coordinate_descent_solver.py
+deleted file mode 100644
+index 0dae10b..0000000
+--- a/coordinate_descent_solver.py
++++ /dev/null
+@@ -1,79 +0,0 @@
+-import time
+-import numpy as np
+-from numba import njit
+-
+-
+-@njit(fastmath=True)
+-def _cd_numba_core(A, diag_A, x, y, max_sweeps, rng_state):
+-    N = len(x)
+-    order = np.arange(N)
+-
+-    for _ in range(max_sweeps):
+-        max_change = 0.0
+-
+-        # Fisher-Yates shuffle in-place
+-        for i in range(N - 1, 0, -1):
+-            rng_state = (rng_state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+-            j = rng_state % (i + 1)
+-            order[i], order[j] = order[j], order[i]
+-
+-        for idx in range(N):
+-            n = order[idx]
+-            x_old = x[n]
+-            b_n = y[n] - diag_A[n] * x_old
+-            mag = abs(b_n)
+-
+-            if mag > 1e-15:
+-                x_new = -b_n / mag
+-            else:
+-                x_new = x_old
+-
+-            diff = x_new - x_old
+-            if diff != 0j:
+-                x[n] = x_new
+-                # A is Hermitian: column A[:, n] == conj(row A[n, :])
+-                # Row access is contiguous in memory (much faster)
+-                row_n = A[n]
+-                for k in range(N):
+-                    y[k] += diff * np.conj(row_n[k])
+-
+-                change = abs(diff)
+-                if change > max_change:
+-                    max_change = change
+-
+-        if max_change < 1e-10:
+-            return rng_state, True
+-
+-    return rng_state, False
+-
+-
+-# Warm-up compilation at import time (not counted in solver runtime)
+-_dummy_A = np.eye(2, dtype=np.complex128)
+-_dummy_d = np.ones(2, dtype=np.complex128)
+-_dummy_x = np.ones(2, dtype=np.complex128)
+-_dummy_y = np.ones(2, dtype=np.complex128)
+-_cd_numba_core(_dummy_A, _dummy_d, _dummy_x, _dummy_y, 1, 42)
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = np.ascontiguousarray(param.x0, dtype=np.complex128)
+-    A = np.ascontiguousarray(param.A, dtype=np.complex128)
+-    N = param.N
+-
+-    y = A @ x
+-    diag_A = np.diag(A).copy()
+-    rng_state = 42
+-
+-    # Run in small batches of sweeps so we can check time accurately
+-    sweeps_per_batch = 1 if N >= 2048 else 20
+-
+-    while (time.perf_counter() - start) < (max_time - 0.08):
+-        rng_state, converged = _cd_numba_core(A, diag_A, x, y, sweeps_per_batch, rng_state)
+-        if converged:
+-            break
+-
+-        # Refresh y periodically to prevent floating-point drift
+-        y = A @ x
+-
+-    return x
+\ No newline at end of file
+diff --git a/engine/executor.py b/engine/executor.py
+index f616893..9a1ee86 100644
+--- a/engine/executor.py
++++ b/engine/executor.py
+@@ -4,6 +4,31 @@ from steps import STEP_REGISTRY
+ from .scheduler import AdaptiveScheduler
+ 
+ 
++def _prepare_stage(stage, param, global_remaining):
++    """Adapt stage parameters to instance properties and enforce pre-flight time guards."""
++    step_name = stage["step"]
++    params = dict(stage.get("params", {}))
++
++    if step_name == "bm_relaxation":
++        # Pre-flight time guard: skip BM relaxation if time is too tight for large N
++        if param.N >= 2048 and global_remaining < 0.8:
++            return None, True
++
++        if params.get("rank") == "auto":
++            if param.N <= 256 and (2 * param.K < param.N - 1):
++                params["rank"] = "full"
++                params.setdefault("seed_weight", 0.0)
++            else:
++                params["rank"] = 2
++
++        # Only bias first column with x if wanted signals exist (J > 0)
++        if "seed_weight" not in params:
++            J = getattr(param, "J", 0)
++            params["seed_weight"] = 2.0 if J > 0 else 0.0
++
++    return params, False
++
++
+ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
+     t_start = time.perf_counter()
+     safety_buffer = 0.06
+@@ -16,6 +41,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+     global_iter = 0
+     last_log_time = -1e9
++    shared_ctx = {"V": None}
+ 
+     if tracker is not None:
+         tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
+@@ -32,11 +58,24 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+         step_name = stage["step"]
+         step_fn = STEP_REGISTRY[step_name]
+-        step_params = stage.get("params", {})
++        step_params, skip_stage = _prepare_stage(stage, param, global_remaining)
++        if skip_stage:
++            continue
++
++        if shared_ctx["V"] is not None:
++            step_params["_shared_V"] = shared_ctx["V"]
++
+         share = stage.get("time_share", 1.0) / total_share
+         stage_budget = (max_time - safety_buffer) * share
+ 
+-        scheduler = AdaptiveScheduler(N=param.N, stage_budget_sec=stage_budget)
++        quantum = float(step_params.get("quantum_sec", 0.03))
++        min_block = int(step_params.get("min_block_iters", 1))
++        scheduler = AdaptiveScheduler(
++            N=param.N,
++            stage_budget_sec=stage_budget,
++            target_quantum_sec=quantum,
++            min_block_iters=min_block,
++        )
+         stage_start = time.perf_counter()
+         state = None
+ 
+@@ -59,27 +98,28 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             elapsed_total = time.perf_counter() - t_start
+             should_log = (tracker is not None) and ((elapsed_total - last_log_time) >= log_interval_sec or converged)
+ 
+-            if should_log or converged or stage_idx == len(stages) - 1:
+-                # Evaluate objective in wrapper only when logging or checking stage result
+-                if should_log or converged:
+-                    cur_obj = float(param.objective(x))
+-                    if cur_obj < best_obj:
+-                        best_obj = cur_obj
+-                        best_x = x.copy()
+-                    if should_log:
+-                        tracker.record_trace(
+-                            stage_idx=stage_idx,
+-                            step_name=step_name,
+-                            iter_num=global_iter,
+-                            elapsed_sec=elapsed_total,
+-                            objective=cur_obj,
+-                        )
+-                        last_log_time = elapsed_total
++            if should_log or converged:
++                cur_obj = float(param.objective(x))
++                if cur_obj < best_obj:
++                    best_obj = cur_obj
++                    best_x = x.copy()
++                if should_log:
++                    tracker.record_trace(
++                        stage_idx=stage_idx,
++                        step_name=step_name,
++                        iter_num=global_iter,
++                        elapsed_sec=elapsed_total,
++                        objective=cur_obj,
++                    )
++                    last_log_time = elapsed_total
+ 
+             if converged:
+                 break
+ 
+-        # Ensure best_x is updated at the end of every stage
++        # Propagate rank-r matrix V if produced by this stage
++        if isinstance(state, dict) and "V" in state:
++            shared_ctx["V"] = state["V"]
++
+         stage_end_obj = float(param.objective(x))
+         if stage_end_obj < best_obj:
+             best_obj = stage_end_obj
+@@ -95,5 +135,11 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             )
+             last_log_time = time.perf_counter() - t_start
+ 
++        # Stop entire pipeline early if global optimality was mathematically certified
++        if isinstance(state, dict) and state.get("certified_optimal", False):
++            best_x = x.copy()
++            best_obj = stage_end_obj
++            break
++
+     total_elapsed = time.perf_counter() - t_start
+     return best_x, best_obj, total_elapsed, global_iter
+\ No newline at end of file
+diff --git a/engine/scheduler.py b/engine/scheduler.py
+index ed486e7..3591243 100644
+--- a/engine/scheduler.py
++++ b/engine/scheduler.py
+@@ -1,13 +1,15 @@
+ class AdaptiveScheduler:
+-    def __init__(self, N, stage_budget_sec, target_quantum_sec=0.03):
++    def __init__(self, N, stage_budget_sec, target_quantum_sec=0.03, min_block_iters=1):
+         self.N = N
+         self.stage_budget_sec = stage_budget_sec
+         self.target_quantum_sec = target_quantum_sec
++        self.min_block_iters = min_block_iters
+         self.ema_iter_time = None
+         self.total_iters = 0
+ 
+     def initial_batch_size(self):
+-        # Conservative initial guess based on N to avoid overshooting time
++        if self.min_block_iters > 1:
++            return self.min_block_iters
+         if self.N <= 128:
+             return 25
+         elif self.N <= 1024:
+@@ -26,13 +28,12 @@ class AdaptiveScheduler:
+         if self.ema_iter_time is None:
+             return self.initial_batch_size()
+ 
+-        # Aim for target_quantum_sec per call, capped by remaining budget
+-        safe_budget = remaining_budget * 0.85
++        safe_budget = remaining_budget * 0.90
+         max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
+         if max_affordable < 1:
+             return 0
+ 
+-        desired = max(1, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
++        desired = max(self.min_block_iters, int(self.target_quantum_sec / max(self.ema_iter_time, 1e-7)))
+         return min(desired, max_affordable)
+ 
+     def update(self, iters_done, batch_elapsed_sec):
+@@ -43,5 +44,4 @@ class AdaptiveScheduler:
+         if self.ema_iter_time is None:
+             self.ema_iter_time = measured_per_iter
+         else:
+-            # Exponential moving average to adapt smoothly to runtime speed
+             self.ema_iter_time = 0.7 * self.ema_iter_time + 0.3 * measured_per_iter
+\ No newline at end of file
+diff --git a/engine/tracker.py b/engine/tracker.py
+index 8b88de4..f118156 100644
+--- a/engine/tracker.py
++++ b/engine/tracker.py
+@@ -44,7 +44,8 @@ class ExperimentStorage:
+     def __init__(self, cfg, base_dir="experiments"):
+         ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+         exp_name = cfg["pipeline"].get("name", cfg["pipeline_name"])
+-        self.exp_dir = os.path.join(base_dir, f"{ts}_{exp_name}")
++        self.exp_folder = f"{ts}_{exp_name}"
++        self.exp_dir = os.path.join(base_dir, self.exp_folder)
+         os.makedirs(self.exp_dir, exist_ok=True)
+ 
+         self.git_info = get_git_info()
+@@ -53,6 +54,7 @@ class ExperimentStorage:
+                 fh.write(self.git_info["diff"])
+ 
+         meta = {
++            "exp_folder": self.exp_folder,
+             "timestamp": ts,
+             "git_commit": self.git_info["commit"],
+             "git_dirty": self.git_info["dirty"],
+@@ -67,6 +69,7 @@ class ExperimentStorage:
+ 
+     def add_run_result(self, instance_name, kind, N, max_time, seed, status, elapsed, init_obj, final_obj, total_iters, collector, x_final):
+         self.summary_rows.append({
++            "exp_folder": self.exp_folder,
+             "instance": instance_name,
+             "kind": kind,
+             "N": N,
+@@ -79,7 +82,8 @@ class ExperimentStorage:
+             "total_iters": total_iters,
+         })
+         if collector is not None:
+-            self.trace_rows.extend(collector.rows)
++            for row in collector.rows:
++                self.trace_rows.append((self.exp_folder,) + row)
+         if x_final is not None:
+             key = f"{instance_name.replace('.npz', '')}_t{int(max_time)}_s{seed}"
+             self.solutions[key] = x_final
+@@ -98,7 +102,7 @@ class ExperimentStorage:
+             traces_path = os.path.join(self.exp_dir, "traces.csv")
+             with open(traces_path, "w", newline="", encoding="utf-8") as fh:
+                 writer = csv.writer(fh)
+-                writer.writerow(["instance", "max_time", "seed", "stage_idx", "step", "iter", "time_sec", "objective"])
++                writer.writerow(["exp_folder", "instance", "max_time", "seed", "stage_idx", "step", "iter", "time_sec", "objective"])
+                 writer.writerows(self.trace_rows)
+ 
+         # Save solutions.npz
+diff --git a/steps/__init__.py b/steps/__init__.py
+index 65d8bbc..90fe256 100644
+--- a/steps/__init__.py
++++ b/steps/__init__.py
+@@ -2,9 +2,14 @@ from .init_steps import step_init_x0, step_init_random
+ from .init_wanted_chirp import step_init_wanted_chirp
+ from .init_spectral import step_init_spectral
+ from .init_best_random import step_init_best_random
++from .init_adaptive import step_init_adaptive
+ from .cd_numba import step_cd_numba
+ from .baseline_gd import step_baseline_gd
+ from .baseline_mm import step_baseline_mm
++from .bm_relaxation import step_bm_relaxation
++from .bm_round import step_bm_round
++from .lbfgs_phase import step_lbfgs_phase
++from .certify_optimal import step_certify_optimal
+ 
+ STEP_REGISTRY = {
+     "init_x0": step_init_x0,
+@@ -12,7 +17,12 @@ STEP_REGISTRY = {
+     "init_wanted_chirp": step_init_wanted_chirp,
+     "init_spectral": step_init_spectral,
+     "init_best_random": step_init_best_random,
++    "init_adaptive": step_init_adaptive,
+     "cd_numba": step_cd_numba,
+     "baseline_gd": step_baseline_gd,
+     "baseline_mm": step_baseline_mm,
++    "bm_relaxation": step_bm_relaxation,
++    "bm_round": step_bm_round,
++    "lbfgs_phase": step_lbfgs_phase,
++    "certify_optimal": step_certify_optimal,
+ }
+\ No newline at end of file
+diff --git a/steps/bm_relaxation.py b/steps/bm_relaxation.py
+new file mode 100644
+index 0000000..0585403
+--- /dev/null
++++ b/steps/bm_relaxation.py
+@@ -0,0 +1,133 @@
++import numpy as np
++from numba import njit
++
++
++@njit(cache=False)
++def _bm_sweeps128(A, V, G, n_sweeps):
++    N, r = V.shape
++    h = np.empty(r, dtype=np.complex128)
++    for s in range(n_sweeps):
++        max_diff = 0.0
++        for k in range(N):
++            akk = A[k, k].real
++            nrm = 0.0
++            for j in range(r):
++                h[j] = G[k, j] - akk * V[k, j]
++                nrm += h[j].real * h[j].real + h[j].imag * h[j].imag
++            nrm = np.sqrt(nrm)
++            if nrm < 1e-300:
++                continue
++            inv = 1.0 / nrm
++            for j in range(r):
++                d = -h[j] * inv - V[k, j]
++                if d != 0j:
++                    V[k, j] += d
++                    row_k = A[k]
++                    for m in range(N):
++                        G[m, j] += np.conj(row_k[m]) * d
++                    ad = abs(d)
++                    if ad > max_diff:
++                        max_diff = ad
++        if max_diff < 1e-11:
++            return s + 1, True
++    return n_sweeps, False
++
++
++@njit(cache=False)
++def _bm_sweeps64(A, V, G, n_sweeps):
++    N, r = V.shape
++    h = np.empty(r, dtype=np.complex64)
++    for s in range(n_sweeps):
++        max_diff = np.float32(0.0)
++        for k in range(N):
++            akk = np.float32(A[k, k].real)
++            nrm = np.float32(0.0)
++            for j in range(r):
++                h[j] = G[k, j] - akk * V[k, j]
++                nrm += h[j].real * h[j].real + h[j].imag * h[j].imag
++            nrm = np.float32(np.sqrt(nrm))
++            if nrm < np.float32(1e-30):
++                continue
++            inv = np.float32(1.0) / nrm
++            for j in range(r):
++                d = -h[j] * inv - V[k, j]
++                if d != 0j:
++                    V[k, j] += d
++                    row_k = A[k]
++                    for m in range(N):
++                        G[m, j] += np.conj(row_k[m]) * d
++                    ad = np.float32(abs(d))
++                    if ad > max_diff:
++                        max_diff = ad
++        if max_diff < np.float32(1e-6):
++            return s + 1, True
++    return n_sweeps, False
++
++
++def _warmup():
++    for dt, fn in ((np.complex128, _bm_sweeps128), (np.complex64, _bm_sweeps64)):
++        A = np.eye(4, dtype=dt)
++        for r in (1, 2, 4):
++            V = (np.ones((4, r)) / np.sqrt(r)).astype(dt)
++            fn(A, V, A @ V, 1)
++
++
++_warmup()
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def _project_rank_v(V, r_new, rng):
++    _, _, Wh = np.linalg.svd(V, full_matrices=False)
++    Vn = V @ np.conj(Wh[:r_new]).T
++    nrm = np.linalg.norm(Vn, axis=1, keepdims=True)
++    bad = nrm[:, 0] < 1e-12
++    if bad.any():
++        Vn[bad] = rng.standard_normal((bad.sum(), r_new)) + 1j * rng.standard_normal((bad.sum(), r_new))
++        nrm = np.linalg.norm(Vn, axis=1, keepdims=True)
++    return Vn / nrm
++
++
++def step_bm_relaxation(x, param, state, n_iters, rng, params):
++    """Run n_iters sweeps of rank-r Burer-Monteiro relaxation."""
++    N = param.N
++    rank_cfg = params.get("rank", 2)
++    r = (int(np.ceil(np.sqrt(N))) + 1) if rank_cfg == "full" else int(rank_cfg)
++    use32 = bool(params.get("precision32", False)) and N > 256
++    dt = np.complex64 if use32 else np.complex128
++    sweeps_fn = _bm_sweeps64 if use32 else _bm_sweeps128
++
++    if state is None:
++        A = np.ascontiguousarray(param.A, dtype=dt)
++        shared_V = params.get("_shared_V")
++
++        if shared_V is not None and params.get("from_shared_V", False):
++            # Rank reduction (e.g., r=4 -> r=2) from a previous BM stage
++            V = _project_rank_v(np.asarray(shared_V, dtype=np.complex128), r, rng)
++        else:
++            V = rng.standard_normal((N, r)) + 1j * rng.standard_normal((N, r))
++            V /= np.linalg.norm(V, axis=1, keepdims=True)
++            seed_weight = float(params.get("seed_weight", 2.0))
++            if seed_weight > 0.0:
++                V[:, 0] += seed_weight * _project_unit(x)
++                V /= np.linalg.norm(V, axis=1, keepdims=True)
++
++        V = np.ascontiguousarray(V.astype(dt))
++        state = {
++            "A": A,
++            "V": V,
++            "G": A @ V,
++            "batches": 0,
++            "use32": use32,
++        }
++
++    done, converged = sweeps_fn(state["A"], state["V"], state["G"], n_iters)
++    state["batches"] += 1
++    if state["use32"] and state["batches"] % 10 == 0:
++        state["G"] = state["A"] @ state["V"]
++
++    x_cand = _project_unit(np.asarray(state["V"][:, 0], dtype=np.complex128))
++    return x_cand, state, done, converged
+\ No newline at end of file
+diff --git a/steps/bm_round.py b/steps/bm_round.py
+new file mode 100644
+index 0000000..b40c6e9
+--- /dev/null
++++ b/steps/bm_round.py
+@@ -0,0 +1,39 @@
++import numpy as np
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def step_bm_round(x, param, state, n_iters, rng, params):
++    """Round rank-r matrix V (from _shared_V) back to a unimodular vector x."""
++    V_raw = params.get("_shared_V")
++    if V_raw is None:
++        return np.ascontiguousarray(x, dtype=np.complex128), state, 1, True
++
++    V = np.asarray(V_raw, dtype=np.complex128)
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    r = V.shape[1]
++    mode = params.get("mode", "best")  # "best" or "principal"
++
++    _, _, Wh = np.linalg.svd(V, full_matrices=False)
++    if mode == "principal":
++        x_best = _project_unit(V @ np.conj(Wh[0]))
++        return np.ascontiguousarray(x_best, dtype=np.complex128), state, 1, True
++
++    n_dirs = int(params.get("n_dirs", 30))
++    dirs = [np.eye(r, dtype=np.complex128)[j] for j in range(r)]
++    dirs.append(np.conj(Wh[0]))
++
++    rand_w = rng.standard_normal((n_dirs, r)) + 1j * rng.standard_normal((n_dirs, r))
++    rand_w /= np.linalg.norm(rand_w, axis=1, keepdims=True)
++    dirs.extend(rand_w)
++
++    W = np.column_stack(dirs)
++    candidates = _project_unit(V @ W)
++    objs = np.real(np.sum(np.conj(candidates) * (A @ candidates), axis=0))
++
++    best_idx = int(np.argmin(objs))
++    x_best = np.ascontiguousarray(candidates[:, best_idx], dtype=np.complex128)
++    return x_best, state, 1, True
+\ No newline at end of file
+diff --git a/steps/certify_optimal.py b/steps/certify_optimal.py
+new file mode 100644
+index 0000000..e336b3d
+--- /dev/null
++++ b/steps/certify_optimal.py
+@@ -0,0 +1,21 @@
++import numpy as np
++
++
++def step_certify_optimal(x, param, state, n_iters, rng, params):
++    """Verify global optimality via dual certificate lambda_min(A - diag(mu)) >= 0."""
++    max_n = int(params.get("max_n", 256))
++    x_cur = np.ascontiguousarray(x, dtype=np.complex128)
++    if param.N > max_n:
++        return x_cur, state, 1, True
++
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    mu = np.real(np.conj(x_cur) * (A @ x_cur))
++    lam_min = float(np.linalg.eigvalsh(A - np.diag(mu))[0])
++
++    tol = float(params.get("tol", 1e-9)) * max(1.0, float(np.abs(np.diag(A)).sum()))
++    is_optimal = lam_min >= -tol
++    if state is None:
++        state = {}
++    state["certified_optimal"] = is_optimal
++    state["lam_min"] = lam_min
++    return x_cur, state, 1, True
+\ No newline at end of file
+diff --git a/steps/init_adaptive.py b/steps/init_adaptive.py
+new file mode 100644
+index 0000000..bbad428
+--- /dev/null
++++ b/steps/init_adaptive.py
+@@ -0,0 +1,11 @@
++from .init_wanted_chirp import step_init_wanted_chirp
++from .init_best_random import step_init_best_random
++
++
++def step_init_adaptive(x, param, state, n_iters, rng, params):
++    """Choose wanted-chirp init if J > 0, otherwise best-of-K random init."""
++    S = getattr(param, "S", None)
++    J = getattr(param, "J", 0)
++    if S is not None and J > 0 and getattr(S, "ndim", 0) == 2 and S.shape[1] > 0:
++        return step_init_wanted_chirp(x, param, state, n_iters, rng, params)
++    return step_init_best_random(x, param, state, n_iters, rng, params)
+\ No newline at end of file
+diff --git a/steps/lbfgs_phase.py b/steps/lbfgs_phase.py
+new file mode 100644
+index 0000000..61b1164
+--- /dev/null
++++ b/steps/lbfgs_phase.py
+@@ -0,0 +1,70 @@
++import numpy as np
++from scipy.optimize import minimize
++from .cd_numba import step_cd_numba
++
++
++def _fg(A, theta):
++    x = np.exp(1j * theta).astype(A.dtype, copy=False)
++    g = A @ x
++    z = np.conj(x) * g
++    zr = np.real(z).astype(np.float64)
++    return float(np.sum(zr)), 2.0 * np.imag(z).astype(np.float64)
++
++
++def step_lbfgs_phase(x, param, state, n_iters, rng, params):
++    """Run up to n_iters of L-BFGS-B on the phase vector theta."""
++    N = param.N
++    use32 = bool(params.get("precision32", False)) and N > 256
++    dt = np.complex64 if use32 else np.complex128
++    m = int(params.get("m", 20))
++
++    if state is None:
++        state = {
++            "A": np.ascontiguousarray(param.A, dtype=dt),
++            "theta": np.angle(x).astype(np.float64),
++            "cd_state": None,
++            "stalls": 0,
++        }
++
++    A = state["A"]
++    theta = state["theta"]
++    best = {"theta": theta.copy(), "F": np.inf, "evals": 0}
++
++    def fun(th):
++        F, grad = _fg(A, th)
++        best["evals"] += 1
++        if F < best["F"]:
++            best["F"] = F
++            best["theta"] = th.copy()
++        return F, grad
++
++    f_before, _ = _fg(A, theta)
++    res = minimize(
++        fun,
++        theta,
++        jac=True,
++        method="L-BFGS-B",
++        options={
++            "maxiter": max(1, int(n_iters)),
++            "maxcor": m,
++            "ftol": 0.0,
++            "gtol": 0.0,
++            "maxfun": max(10, int(n_iters) * 5),
++        },
++    )
++
++    state["theta"] = best["theta"]
++    x_new = np.exp(1j * state["theta"]).astype(np.complex128)
++    iters_done = max(1, int(getattr(res, "nit", 1)))
++
++    # If L-BFGS stalled early on line search, run a few robust CD sweeps to escape
++    if best["F"] >= f_before * (1.0 - 1e-11) and iters_done < n_iters:
++        state["stalls"] += 1
++        if state["stalls"] > 3:
++            return x_new, state, iters_done, True
++        x_cd, state["cd_state"], _, _ = step_cd_numba(x_new, param, state["cd_state"], 3, rng, {})
++        state["theta"] = np.angle(x_cd).astype(np.float64)
++        return x_cd, state, iters_done + 3, False
++
++    state["stalls"] = 0
++    return x_new, state, iters_done, False
+\ No newline at end of file
+diff --git "a/\327\250\327\242\327\231\327\225\327\240\327\225\327\252 \327\251\327\234\327\231" "b/\327\250\327\242\327\231\327\225\327\240\327\225\327\252 \327\251\327\234\327\231"
+new file mode 100644
+index 0000000..1d45d4e
+--- /dev/null
++++ "b/\327\250\327\242\327\231\327\225\327\240\327\225\327\252 \327\251\327\234\327\231"	
+@@ -0,0 +1,2 @@
++לעשות את כל הבדיקות של הזמנים לא בעזרת קבועים אלא בעזרת פונ' (כתלות בזמן, ב-N וכו')
++לעבור על המאמרים ולהוציא מהם רעיונות
+\ No newline at end of file

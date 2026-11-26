@@ -1,0 +1,700 @@
+diff --git a/baseline_GD_solver.py b/baseline_GD_solver.py
+deleted file mode 100644
+index cf36215..0000000
+--- a/baseline_GD_solver.py
++++ /dev/null
+@@ -1,53 +0,0 @@
+-import time
+-import numpy as np
+-from problem import objective
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = param.x0.copy()               # the starting point (works fine now!)
+-    theta = np.angle(x)               # extract initial phases
+-    A = param.A
+-    N = param.N
+-
+-    f_curr = objective(x, param)
+-
+-    # Start with step size proportional to N because gradient scales as 1/N
+-    alpha = float(N)
+-    beta = 0.5
+-    c = 1e-4
+-
+-    # Run iterations until time limit (leaving a 0.05s safety buffer)
+-    while (time.perf_counter() - start) < (max_time - 0.05):
+-        # Compute gradient of f(exp(i * theta)) with respect to theta
+-        Ax = A @ x
+-        grad = (2.0 / N) * np.imag(np.conj(x) * Ax)
+-        grad_norm_sq = float(np.dot(grad, grad))
+-
+-        if grad_norm_sq < 1e-24:
+-            break
+-
+-        # Try increasing step size slightly from previous iteration
+-        alpha *= 1.5
+-
+-        # Backtracking line search (Armijo condition)
+-        while alpha > 1e-15:
+-            if (time.perf_counter() - start) >= (max_time - 0.05):
+-                return x
+-
+-            theta_next = theta - alpha * grad
+-            x_next = np.exp(1j * theta_next)
+-            f_next = objective(x_next, param)
+-
+-            if f_next <= f_curr - c * alpha * grad_norm_sq:
+-                break
+-            alpha *= beta
+-
+-        if alpha <= 1e-15:
+-            break
+-
+-        theta = theta_next
+-        x = x_next
+-        f_curr = f_next
+-
+-    return x
+\ No newline at end of file
+diff --git a/baseline_power_solver.py b/baseline_power_solver.py
+deleted file mode 100644
+index 4397c73..0000000
+--- a/baseline_power_solver.py
++++ /dev/null
+@@ -1,35 +0,0 @@
+-import time
+-import numpy as np
+-from scipy.linalg import eigh
+-from scipy.sparse.linalg import eigsh
+-from problem import project
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = param.x0.copy()  # the starting point
+-    A = param.A
+-    N = param.N
+-
+-    # Find the largest eigenvalue of A
+-    if N <= 256:
+-        lam = eigh(A, eigvals_only=True, subset_by_index=[N - 1, N - 1])[0]
+-    else:
+-        lam = eigsh(A, k=1, which='LA', return_eigenvectors=False)[0]
+-
+-    # Small safety margin to ensure (lam * I - A) is positive semidefinite
+-    lam = float(np.real(lam)) * 1.001
+-
+-    # Run iterations until time limit (leaving a 0.05s safety buffer)
+-    while (time.perf_counter() - start) < (max_time - 0.05):
+-        y = lam * x - (A @ x)
+-        x_next = project(y, param)
+-
+-        # Stop early if converged
+-        if np.max(np.abs(x_next - x)) < 1e-10:
+-            x = x_next
+-            break
+-
+-        x = x_next
+-
+-    return x
+\ No newline at end of file
+diff --git a/config/active.json b/config/active.json
+index 09ea0d9..3b924ea 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,7 +1,7 @@
+ {
+-  "pipeline": "only_init_spectral",
++  "pipeline": "partner_short",
+   "overrides": {
+     "instances": "all",
+-    "time_limits": [0.1, 3.0]
++    "time_limits": [5.0]
+   }
+ }
+\ No newline at end of file
+diff --git a/config/pipelines/partner_long.json b/config/pipelines/partner_long.json
+new file mode 100644
+index 0000000..481faff
+--- /dev/null
++++ b/config/pipelines/partner_long.json
+@@ -0,0 +1,12 @@
++{
++  "name": "partner_long",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.01, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.45, "params": { "rank": 4, "precision32": true } },
++    { "step": "bm_relaxation", "time_share": 0.25, "params": { "rank": 2, "from_shared_V": true, "precision32": true } },
++    { "step": "bm_round", "time_share": 0.01, "params": { "mode": "principal" } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "lbfgs_phase", "time_share": 0.20, "params": { "precision32": true } },
++    { "step": "lbfgs_phase", "time_share": 0.07, "params": { "precision32": false } }
++  ]
++}
+\ No newline at end of file
+diff --git a/config/pipelines/partner_short.json b/config/pipelines/partner_short.json
+new file mode 100644
+index 0000000..708f19d
+--- /dev/null
++++ b/config/pipelines/partner_short.json
+@@ -0,0 +1,11 @@
++{
++  "name": "partner_short",
++  "stages": [
++    { "step": "init_wanted_chirp", "time_share": 0.02, "params": {} },
++    { "step": "bm_relaxation", "time_share": 0.55, "params": { "rank": "auto", "precision32": true } },
++    { "step": "bm_round", "time_share": 0.02, "params": { "mode": "best", "n_dirs": 30 } },
++    { "step": "certify_optimal", "time_share": 0.01, "params": { "max_n": 256 } },
++    { "step": "lbfgs_phase", "time_share": 0.32, "params": { "precision32": true } },
++    { "step": "lbfgs_phase", "time_share": 0.08, "params": { "precision32": false } }
++  ]
++}
+\ No newline at end of file
+diff --git a/coordinate_descent_solver.py b/coordinate_descent_solver.py
+deleted file mode 100644
+index 0dae10b..0000000
+--- a/coordinate_descent_solver.py
++++ /dev/null
+@@ -1,79 +0,0 @@
+-import time
+-import numpy as np
+-from numba import njit
+-
+-
+-@njit(fastmath=True)
+-def _cd_numba_core(A, diag_A, x, y, max_sweeps, rng_state):
+-    N = len(x)
+-    order = np.arange(N)
+-
+-    for _ in range(max_sweeps):
+-        max_change = 0.0
+-
+-        # Fisher-Yates shuffle in-place
+-        for i in range(N - 1, 0, -1):
+-            rng_state = (rng_state * 6364136223846793005 + 1442695040888963407) & 0xFFFFFFFFFFFFFFFF
+-            j = rng_state % (i + 1)
+-            order[i], order[j] = order[j], order[i]
+-
+-        for idx in range(N):
+-            n = order[idx]
+-            x_old = x[n]
+-            b_n = y[n] - diag_A[n] * x_old
+-            mag = abs(b_n)
+-
+-            if mag > 1e-15:
+-                x_new = -b_n / mag
+-            else:
+-                x_new = x_old
+-
+-            diff = x_new - x_old
+-            if diff != 0j:
+-                x[n] = x_new
+-                # A is Hermitian: column A[:, n] == conj(row A[n, :])
+-                # Row access is contiguous in memory (much faster)
+-                row_n = A[n]
+-                for k in range(N):
+-                    y[k] += diff * np.conj(row_n[k])
+-
+-                change = abs(diff)
+-                if change > max_change:
+-                    max_change = change
+-
+-        if max_change < 1e-10:
+-            return rng_state, True
+-
+-    return rng_state, False
+-
+-
+-# Warm-up compilation at import time (not counted in solver runtime)
+-_dummy_A = np.eye(2, dtype=np.complex128)
+-_dummy_d = np.ones(2, dtype=np.complex128)
+-_dummy_x = np.ones(2, dtype=np.complex128)
+-_dummy_y = np.ones(2, dtype=np.complex128)
+-_cd_numba_core(_dummy_A, _dummy_d, _dummy_x, _dummy_y, 1, 42)
+-
+-
+-def solver(param, max_time):
+-    start = time.perf_counter()
+-    x = np.ascontiguousarray(param.x0, dtype=np.complex128)
+-    A = np.ascontiguousarray(param.A, dtype=np.complex128)
+-    N = param.N
+-
+-    y = A @ x
+-    diag_A = np.diag(A).copy()
+-    rng_state = 42
+-
+-    # Run in small batches of sweeps so we can check time accurately
+-    sweeps_per_batch = 1 if N >= 2048 else 20
+-
+-    while (time.perf_counter() - start) < (max_time - 0.08):
+-        rng_state, converged = _cd_numba_core(A, diag_A, x, y, sweeps_per_batch, rng_state)
+-        if converged:
+-            break
+-
+-        # Refresh y periodically to prevent floating-point drift
+-        y = A @ x
+-
+-    return x
+\ No newline at end of file
+diff --git a/engine/executor.py b/engine/executor.py
+index f616893..6937a5f 100644
+--- a/engine/executor.py
++++ b/engine/executor.py
+@@ -4,6 +4,31 @@ from steps import STEP_REGISTRY
+ from .scheduler import AdaptiveScheduler
+ 
+ 
++def _prepare_stage(stage, param, global_remaining):
++    """Adapt stage parameters to instance properties and enforce pre-flight time guards."""
++    step_name = stage["step"]
++    params = dict(stage.get("params", {}))
++
++    if step_name == "bm_relaxation":
++        # Pre-flight time guard: skip BM relaxation if time is too tight for large N
++        if param.N >= 2048 and global_remaining < 0.8:
++            return None, True
++
++        if params.get("rank") == "auto":
++            if param.N <= 256 and (2 * param.K < param.N - 1):
++                params["rank"] = "full"
++                params.setdefault("seed_weight", 0.0)
++            else:
++                params["rank"] = 2
++
++        # Only bias first column with x if wanted signals exist (J > 0)
++        if "seed_weight" not in params:
++            J = getattr(param, "J", 0)
++            params["seed_weight"] = 2.0 if J > 0 else 0.0
++
++    return params, False
++
++
+ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_interval_sec=0.025):
+     t_start = time.perf_counter()
+     safety_buffer = 0.06
+@@ -16,6 +41,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+     global_iter = 0
+     last_log_time = -1e9
++    shared_ctx = {"V": None}
+ 
+     if tracker is not None:
+         tracker.record_trace(stage_idx=0, step_name="initial", iter_num=0, elapsed_sec=0.0, objective=best_obj)
+@@ -32,7 +58,13 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+ 
+         step_name = stage["step"]
+         step_fn = STEP_REGISTRY[step_name]
+-        step_params = stage.get("params", {})
++        step_params, skip_stage = _prepare_stage(stage, param, global_remaining)
++        if skip_stage:
++            continue
++
++        if shared_ctx["V"] is not None:
++            step_params["_shared_V"] = shared_ctx["V"]
++
+         share = stage.get("time_share", 1.0) / total_share
+         stage_budget = (max_time - safety_buffer) * share
+ 
+@@ -59,27 +91,28 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             elapsed_total = time.perf_counter() - t_start
+             should_log = (tracker is not None) and ((elapsed_total - last_log_time) >= log_interval_sec or converged)
+ 
+-            if should_log or converged or stage_idx == len(stages) - 1:
+-                # Evaluate objective in wrapper only when logging or checking stage result
+-                if should_log or converged:
+-                    cur_obj = float(param.objective(x))
+-                    if cur_obj < best_obj:
+-                        best_obj = cur_obj
+-                        best_x = x.copy()
+-                    if should_log:
+-                        tracker.record_trace(
+-                            stage_idx=stage_idx,
+-                            step_name=step_name,
+-                            iter_num=global_iter,
+-                            elapsed_sec=elapsed_total,
+-                            objective=cur_obj,
+-                        )
+-                        last_log_time = elapsed_total
++            if should_log or converged:
++                cur_obj = float(param.objective(x))
++                if cur_obj < best_obj:
++                    best_obj = cur_obj
++                    best_x = x.copy()
++                if should_log:
++                    tracker.record_trace(
++                        stage_idx=stage_idx,
++                        step_name=step_name,
++                        iter_num=global_iter,
++                        elapsed_sec=elapsed_total,
++                        objective=cur_obj,
++                    )
++                    last_log_time = elapsed_total
+ 
+             if converged:
+                 break
+ 
+-        # Ensure best_x is updated at the end of every stage
++        # Propagate rank-r matrix V if produced by this stage
++        if isinstance(state, dict) and "V" in state:
++            shared_ctx["V"] = state["V"]
++
+         stage_end_obj = float(param.objective(x))
+         if stage_end_obj < best_obj:
+             best_obj = stage_end_obj
+@@ -95,5 +128,11 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
+             )
+             last_log_time = time.perf_counter() - t_start
+ 
++        # Stop entire pipeline early if global optimality was mathematically certified
++        if isinstance(state, dict) and state.get("certified_optimal", False):
++            best_x = x.copy()
++            best_obj = stage_end_obj
++            break
++
+     total_elapsed = time.perf_counter() - t_start
+     return best_x, best_obj, total_elapsed, global_iter
+\ No newline at end of file
+diff --git a/steps/__init__.py b/steps/__init__.py
+index 65d8bbc..90fe256 100644
+--- a/steps/__init__.py
++++ b/steps/__init__.py
+@@ -2,9 +2,14 @@ from .init_steps import step_init_x0, step_init_random
+ from .init_wanted_chirp import step_init_wanted_chirp
+ from .init_spectral import step_init_spectral
+ from .init_best_random import step_init_best_random
++from .init_adaptive import step_init_adaptive
+ from .cd_numba import step_cd_numba
+ from .baseline_gd import step_baseline_gd
+ from .baseline_mm import step_baseline_mm
++from .bm_relaxation import step_bm_relaxation
++from .bm_round import step_bm_round
++from .lbfgs_phase import step_lbfgs_phase
++from .certify_optimal import step_certify_optimal
+ 
+ STEP_REGISTRY = {
+     "init_x0": step_init_x0,
+@@ -12,7 +17,12 @@ STEP_REGISTRY = {
+     "init_wanted_chirp": step_init_wanted_chirp,
+     "init_spectral": step_init_spectral,
+     "init_best_random": step_init_best_random,
++    "init_adaptive": step_init_adaptive,
+     "cd_numba": step_cd_numba,
+     "baseline_gd": step_baseline_gd,
+     "baseline_mm": step_baseline_mm,
++    "bm_relaxation": step_bm_relaxation,
++    "bm_round": step_bm_round,
++    "lbfgs_phase": step_lbfgs_phase,
++    "certify_optimal": step_certify_optimal,
+ }
+\ No newline at end of file
+diff --git a/steps/bm_relaxation.py b/steps/bm_relaxation.py
+new file mode 100644
+index 0000000..0585403
+--- /dev/null
++++ b/steps/bm_relaxation.py
+@@ -0,0 +1,133 @@
++import numpy as np
++from numba import njit
++
++
++@njit(cache=False)
++def _bm_sweeps128(A, V, G, n_sweeps):
++    N, r = V.shape
++    h = np.empty(r, dtype=np.complex128)
++    for s in range(n_sweeps):
++        max_diff = 0.0
++        for k in range(N):
++            akk = A[k, k].real
++            nrm = 0.0
++            for j in range(r):
++                h[j] = G[k, j] - akk * V[k, j]
++                nrm += h[j].real * h[j].real + h[j].imag * h[j].imag
++            nrm = np.sqrt(nrm)
++            if nrm < 1e-300:
++                continue
++            inv = 1.0 / nrm
++            for j in range(r):
++                d = -h[j] * inv - V[k, j]
++                if d != 0j:
++                    V[k, j] += d
++                    row_k = A[k]
++                    for m in range(N):
++                        G[m, j] += np.conj(row_k[m]) * d
++                    ad = abs(d)
++                    if ad > max_diff:
++                        max_diff = ad
++        if max_diff < 1e-11:
++            return s + 1, True
++    return n_sweeps, False
++
++
++@njit(cache=False)
++def _bm_sweeps64(A, V, G, n_sweeps):
++    N, r = V.shape
++    h = np.empty(r, dtype=np.complex64)
++    for s in range(n_sweeps):
++        max_diff = np.float32(0.0)
++        for k in range(N):
++            akk = np.float32(A[k, k].real)
++            nrm = np.float32(0.0)
++            for j in range(r):
++                h[j] = G[k, j] - akk * V[k, j]
++                nrm += h[j].real * h[j].real + h[j].imag * h[j].imag
++            nrm = np.float32(np.sqrt(nrm))
++            if nrm < np.float32(1e-30):
++                continue
++            inv = np.float32(1.0) / nrm
++            for j in range(r):
++                d = -h[j] * inv - V[k, j]
++                if d != 0j:
++                    V[k, j] += d
++                    row_k = A[k]
++                    for m in range(N):
++                        G[m, j] += np.conj(row_k[m]) * d
++                    ad = np.float32(abs(d))
++                    if ad > max_diff:
++                        max_diff = ad
++        if max_diff < np.float32(1e-6):
++            return s + 1, True
++    return n_sweeps, False
++
++
++def _warmup():
++    for dt, fn in ((np.complex128, _bm_sweeps128), (np.complex64, _bm_sweeps64)):
++        A = np.eye(4, dtype=dt)
++        for r in (1, 2, 4):
++            V = (np.ones((4, r)) / np.sqrt(r)).astype(dt)
++            fn(A, V, A @ V, 1)
++
++
++_warmup()
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def _project_rank_v(V, r_new, rng):
++    _, _, Wh = np.linalg.svd(V, full_matrices=False)
++    Vn = V @ np.conj(Wh[:r_new]).T
++    nrm = np.linalg.norm(Vn, axis=1, keepdims=True)
++    bad = nrm[:, 0] < 1e-12
++    if bad.any():
++        Vn[bad] = rng.standard_normal((bad.sum(), r_new)) + 1j * rng.standard_normal((bad.sum(), r_new))
++        nrm = np.linalg.norm(Vn, axis=1, keepdims=True)
++    return Vn / nrm
++
++
++def step_bm_relaxation(x, param, state, n_iters, rng, params):
++    """Run n_iters sweeps of rank-r Burer-Monteiro relaxation."""
++    N = param.N
++    rank_cfg = params.get("rank", 2)
++    r = (int(np.ceil(np.sqrt(N))) + 1) if rank_cfg == "full" else int(rank_cfg)
++    use32 = bool(params.get("precision32", False)) and N > 256
++    dt = np.complex64 if use32 else np.complex128
++    sweeps_fn = _bm_sweeps64 if use32 else _bm_sweeps128
++
++    if state is None:
++        A = np.ascontiguousarray(param.A, dtype=dt)
++        shared_V = params.get("_shared_V")
++
++        if shared_V is not None and params.get("from_shared_V", False):
++            # Rank reduction (e.g., r=4 -> r=2) from a previous BM stage
++            V = _project_rank_v(np.asarray(shared_V, dtype=np.complex128), r, rng)
++        else:
++            V = rng.standard_normal((N, r)) + 1j * rng.standard_normal((N, r))
++            V /= np.linalg.norm(V, axis=1, keepdims=True)
++            seed_weight = float(params.get("seed_weight", 2.0))
++            if seed_weight > 0.0:
++                V[:, 0] += seed_weight * _project_unit(x)
++                V /= np.linalg.norm(V, axis=1, keepdims=True)
++
++        V = np.ascontiguousarray(V.astype(dt))
++        state = {
++            "A": A,
++            "V": V,
++            "G": A @ V,
++            "batches": 0,
++            "use32": use32,
++        }
++
++    done, converged = sweeps_fn(state["A"], state["V"], state["G"], n_iters)
++    state["batches"] += 1
++    if state["use32"] and state["batches"] % 10 == 0:
++        state["G"] = state["A"] @ state["V"]
++
++    x_cand = _project_unit(np.asarray(state["V"][:, 0], dtype=np.complex128))
++    return x_cand, state, done, converged
+\ No newline at end of file
+diff --git a/steps/bm_round.py b/steps/bm_round.py
+new file mode 100644
+index 0000000..b40c6e9
+--- /dev/null
++++ b/steps/bm_round.py
+@@ -0,0 +1,39 @@
++import numpy as np
++
++
++def _project_unit(y):
++    mag = np.abs(y)
++    return np.where(mag > 1e-15, y / np.where(mag > 1e-15, mag, 1.0), 1.0 + 0j)
++
++
++def step_bm_round(x, param, state, n_iters, rng, params):
++    """Round rank-r matrix V (from _shared_V) back to a unimodular vector x."""
++    V_raw = params.get("_shared_V")
++    if V_raw is None:
++        return np.ascontiguousarray(x, dtype=np.complex128), state, 1, True
++
++    V = np.asarray(V_raw, dtype=np.complex128)
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    r = V.shape[1]
++    mode = params.get("mode", "best")  # "best" or "principal"
++
++    _, _, Wh = np.linalg.svd(V, full_matrices=False)
++    if mode == "principal":
++        x_best = _project_unit(V @ np.conj(Wh[0]))
++        return np.ascontiguousarray(x_best, dtype=np.complex128), state, 1, True
++
++    n_dirs = int(params.get("n_dirs", 30))
++    dirs = [np.eye(r, dtype=np.complex128)[j] for j in range(r)]
++    dirs.append(np.conj(Wh[0]))
++
++    rand_w = rng.standard_normal((n_dirs, r)) + 1j * rng.standard_normal((n_dirs, r))
++    rand_w /= np.linalg.norm(rand_w, axis=1, keepdims=True)
++    dirs.extend(rand_w)
++
++    W = np.column_stack(dirs)
++    candidates = _project_unit(V @ W)
++    objs = np.real(np.sum(np.conj(candidates) * (A @ candidates), axis=0))
++
++    best_idx = int(np.argmin(objs))
++    x_best = np.ascontiguousarray(candidates[:, best_idx], dtype=np.complex128)
++    return x_best, state, 1, True
+\ No newline at end of file
+diff --git a/steps/certify_optimal.py b/steps/certify_optimal.py
+new file mode 100644
+index 0000000..e336b3d
+--- /dev/null
++++ b/steps/certify_optimal.py
+@@ -0,0 +1,21 @@
++import numpy as np
++
++
++def step_certify_optimal(x, param, state, n_iters, rng, params):
++    """Verify global optimality via dual certificate lambda_min(A - diag(mu)) >= 0."""
++    max_n = int(params.get("max_n", 256))
++    x_cur = np.ascontiguousarray(x, dtype=np.complex128)
++    if param.N > max_n:
++        return x_cur, state, 1, True
++
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    mu = np.real(np.conj(x_cur) * (A @ x_cur))
++    lam_min = float(np.linalg.eigvalsh(A - np.diag(mu))[0])
++
++    tol = float(params.get("tol", 1e-9)) * max(1.0, float(np.abs(np.diag(A)).sum()))
++    is_optimal = lam_min >= -tol
++    if state is None:
++        state = {}
++    state["certified_optimal"] = is_optimal
++    state["lam_min"] = lam_min
++    return x_cur, state, 1, True
+\ No newline at end of file
+diff --git a/steps/init_adaptive.py b/steps/init_adaptive.py
+new file mode 100644
+index 0000000..bbad428
+--- /dev/null
++++ b/steps/init_adaptive.py
+@@ -0,0 +1,11 @@
++from .init_wanted_chirp import step_init_wanted_chirp
++from .init_best_random import step_init_best_random
++
++
++def step_init_adaptive(x, param, state, n_iters, rng, params):
++    """Choose wanted-chirp init if J > 0, otherwise best-of-K random init."""
++    S = getattr(param, "S", None)
++    J = getattr(param, "J", 0)
++    if S is not None and J > 0 and getattr(S, "ndim", 0) == 2 and S.shape[1] > 0:
++        return step_init_wanted_chirp(x, param, state, n_iters, rng, params)
++    return step_init_best_random(x, param, state, n_iters, rng, params)
+\ No newline at end of file
+diff --git a/steps/lbfgs_phase.py b/steps/lbfgs_phase.py
+new file mode 100644
+index 0000000..61b1164
+--- /dev/null
++++ b/steps/lbfgs_phase.py
+@@ -0,0 +1,70 @@
++import numpy as np
++from scipy.optimize import minimize
++from .cd_numba import step_cd_numba
++
++
++def _fg(A, theta):
++    x = np.exp(1j * theta).astype(A.dtype, copy=False)
++    g = A @ x
++    z = np.conj(x) * g
++    zr = np.real(z).astype(np.float64)
++    return float(np.sum(zr)), 2.0 * np.imag(z).astype(np.float64)
++
++
++def step_lbfgs_phase(x, param, state, n_iters, rng, params):
++    """Run up to n_iters of L-BFGS-B on the phase vector theta."""
++    N = param.N
++    use32 = bool(params.get("precision32", False)) and N > 256
++    dt = np.complex64 if use32 else np.complex128
++    m = int(params.get("m", 20))
++
++    if state is None:
++        state = {
++            "A": np.ascontiguousarray(param.A, dtype=dt),
++            "theta": np.angle(x).astype(np.float64),
++            "cd_state": None,
++            "stalls": 0,
++        }
++
++    A = state["A"]
++    theta = state["theta"]
++    best = {"theta": theta.copy(), "F": np.inf, "evals": 0}
++
++    def fun(th):
++        F, grad = _fg(A, th)
++        best["evals"] += 1
++        if F < best["F"]:
++            best["F"] = F
++            best["theta"] = th.copy()
++        return F, grad
++
++    f_before, _ = _fg(A, theta)
++    res = minimize(
++        fun,
++        theta,
++        jac=True,
++        method="L-BFGS-B",
++        options={
++            "maxiter": max(1, int(n_iters)),
++            "maxcor": m,
++            "ftol": 0.0,
++            "gtol": 0.0,
++            "maxfun": max(10, int(n_iters) * 5),
++        },
++    )
++
++    state["theta"] = best["theta"]
++    x_new = np.exp(1j * state["theta"]).astype(np.complex128)
++    iters_done = max(1, int(getattr(res, "nit", 1)))
++
++    # If L-BFGS stalled early on line search, run a few robust CD sweeps to escape
++    if best["F"] >= f_before * (1.0 - 1e-11) and iters_done < n_iters:
++        state["stalls"] += 1
++        if state["stalls"] > 3:
++            return x_new, state, iters_done, True
++        x_cd, state["cd_state"], _, _ = step_cd_numba(x_new, param, state["cd_state"], 3, rng, {})
++        state["theta"] = np.angle(x_cd).astype(np.float64)
++        return x_cd, state, iters_done + 3, False
++
++    state["stalls"] = 0
++    return x_new, state, iters_done, False
+\ No newline at end of file

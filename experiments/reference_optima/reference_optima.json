@@ -1,0 +1,7 @@
+{
+  "C_1.npz": {
+    "best_objective": 0.011247880551760646,
+    "certified_optimal": false,
+    "search_time_sec": 1165.57
+  }
+}
