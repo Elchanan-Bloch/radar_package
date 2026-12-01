@@ -1,0 +1,92 @@
+{
+  "exp_folder": "2026-11-30_11-53-23_hybrid_adaptive",
+  "timestamp": "2026-11-30_11-53-23",
+  "git_commit": "3b9ded2",
+  "git_dirty": true,
+  "config": {
+    "pipeline_name": "hybrid_adaptive",
+    "run": {
+      "instances": [
+        "C_1.npz",
+        "C_2.npz",
+        "C_3.npz"
+      ],
+      "time_limits": [
+        5.0,
+        20.0
+      ],
+      "seeds": [
+        42
+      ]
+    },
+    "logging": {
+      "track_progress": true,
+      "log_interval_sec": 0.025,
+      "save_solutions": true,
+      "git_mode": "record"
+    },
+    "hardware": {
+      "single_thread_blas": true,
+      "cpu_core": 0
+    },
+    "pipeline": {
+      "name": "hybrid_adaptive",
+      "policy": "adaptive",
+      "stages": [
+        {
+          "role": "init",
+          "step": "init_wanted_chirp",
+          "params": {}
+        },
+        {
+          "role": "bm_r4",
+          "step": "bm_relaxation",
+          "params": {
+            "precision32": true
+          }
+        },
+        {
+          "role": "bm_r2",
+          "step": "bm_relaxation",
+          "params": {
+            "precision32": true
+          }
+        },
+        {
+          "role": "round",
+          "step": "bm_round",
+          "params": {
+            "mode": "best",
+            "n_dirs": 30
+          }
+        },
+        {
+          "role": "certify",
+          "step": "certify_optimal",
+          "params": {
+            "max_n": 384
+          }
+        },
+        {
+          "role": "cd_bridge",
+          "step": "cd_numba",
+          "params": {}
+        },
+        {
+          "role": "lbfgs32",
+          "step": "lbfgs_phase",
+          "params": {
+            "precision32": true
+          }
+        },
+        {
+          "role": "lbfgs64",
+          "step": "lbfgs_phase",
+          "params": {
+            "precision32": false
+          }
+        }
+      ]
+    }
+  }
+}

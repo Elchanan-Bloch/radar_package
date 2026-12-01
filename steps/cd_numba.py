@@ -54,17 +54,22 @@ _cd_numba_sweeps(_dA, _dd, _dx, _dy, 1, 42)
 
 def step_cd_numba(x, param, state, n_iters, rng, params):
     """Perform n_iters full sweeps of Coordinate Descent using Numba."""
+    x = np.ascontiguousarray(x, dtype=np.complex128).copy()
+    N = len(x)
+
     if state is None:
         A = np.ascontiguousarray(param.A, dtype=np.complex128)
+        y0 = A @ x
+        init_obj = float(np.real(np.vdot(x, y0))) / N
         state = {
             "A": A,
             "diag_A": np.diag(A).copy(),
-            "y": A @ x,
+            "y": y0,
             "rng_state": int(rng.integers(1, 2**62)),
             "batches_run": 0,
+            "obj_hist": [init_obj],
         }
 
-    x = np.ascontiguousarray(x, dtype=np.complex128).copy()
     rng_state, done_iters, converged = _cd_numba_sweeps(
         state["A"], state["diag_A"], x, state["y"], n_iters, state["rng_state"]
     )
@@ -74,5 +79,19 @@ def step_cd_numba(x, param, state, n_iters, rng, params):
     # Refresh y periodically to prevent floating-point drift
     if state["batches_run"] % 10 == 0:
         state["y"] = state["A"] @ x
+
+    # Check relative dynamic-range convergence using already-maintained y = A @ x (O(N))
+    if not converged:
+        curr_obj = float(np.real(np.vdot(x, state["y"]))) / N
+        hist = state["obj_hist"]
+        hist.append(curr_obj)
+
+        win = int(params.get("stop_window", 3))
+        rel_tol = float(params.get("rel_tol", 5e-3))
+        if len(hist) > win + 1:
+            total_drop = hist[0] - hist[-1]
+            recent_drop = hist[-1 - win] - hist[-1]
+            if total_drop > 1e-12 and (recent_drop / total_drop) < rel_tol:
+                converged = True
 
     return x, state, done_iters, converged

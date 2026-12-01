@@ -10,6 +10,7 @@ from .bm_relaxation import step_bm_relaxation
 from .bm_round import step_bm_round
 from .lbfgs_phase import step_lbfgs_phase
 from .certify_optimal import step_certify_optimal
+from .partner_solver import step_partner_solver
 
 STEP_REGISTRY = {
     "init_x0": step_init_x0,
@@ -25,4 +26,5 @@ STEP_REGISTRY = {
     "bm_round": step_bm_round,
     "lbfgs_phase": step_lbfgs_phase,
     "certify_optimal": step_certify_optimal,
+    "partner_solver": step_partner_solver,
 }

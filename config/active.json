@@ -1,5 +1,5 @@
 {
-  "pipeline": "hybrid_adaptive",
+  "pipeline": "partner_fixed",
   "overrides": {
     "instances": "all",
     "time_limits": [5.0, 20.0]

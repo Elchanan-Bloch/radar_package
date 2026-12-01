@@ -14,7 +14,9 @@ class AdaptiveScheduler:
         return 1
 
     def next_batch_size(self, stage_elapsed_sec, global_remaining_sec, safety_buffer=0.05):
-        usable_global = global_remaining_sec - safety_buffer
+        iter_guard = 2.2 * self.ema_iter_time if self.ema_iter_time is not None else 0.0
+        effective_buffer = max(safety_buffer, iter_guard)
+        usable_global = global_remaining_sec - effective_buffer
         usable_stage = self.stage_budget_sec - stage_elapsed_sec
         remaining_budget = min(usable_global, usable_stage)
 
@@ -24,7 +26,7 @@ class AdaptiveScheduler:
         if self.ema_iter_time is None:
             return self.initial_batch_size()
 
-        # Use 97% of remaining budget (safety_buffer is already subtracted above)
+        # Use 97% of remaining budget (effective_buffer is already subtracted above)
         safe_budget = remaining_budget * 0.97
         max_affordable = int(safe_budget / max(self.ema_iter_time, 1e-7))
         if max_affordable < 1:

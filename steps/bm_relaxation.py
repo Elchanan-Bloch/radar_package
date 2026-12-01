@@ -135,13 +135,16 @@ def step_bm_relaxation(x, param, state, n_iters, rng, params):
                 V /= np.linalg.norm(V, axis=1, keepdims=True)
 
         V = np.ascontiguousarray(V.astype(dt))
+        G0 = A @ V
+        init_relax = float(np.real(np.sum(np.conj(V) * G0))) / N
         state = {
             "A": A,
             "V": V,
-            "G": A @ V,
+            "G": G0,
             "rng_state": int(rng.integers(1, 2**62)),
             "batches": 0,
             "use32": use32,
+            "relax_hist": [init_relax],
         }
 
     rng_state, done, converged = sweeps_fn(state["A"], state["V"], state["G"], n_iters, state["rng_state"])
@@ -149,6 +152,20 @@ def step_bm_relaxation(x, param, state, n_iters, rng, params):
     state["batches"] += 1
     if state["use32"] and state["batches"] % 10 == 0:
         state["G"] = state["A"] @ state["V"]
+
+    # Track relaxation objective f_relax(V) = Re(<V, AV>) / N and stop early if saturated
+    relax_obj = float(np.real(np.sum(np.conj(state["V"]) * state["G"]))) / N
+    state["relax_obj"] = relax_obj
+    hist = state["relax_hist"]
+    hist.append(relax_obj)
+
+    win = int(params.get("stop_window", 3))
+    rel_tol = float(params.get("rel_tol", 1e-3))
+    if not converged and len(hist) > win:
+        total_drop = hist[0] - hist[-1]
+        recent_drop = hist[-1 - win] - hist[-1]
+        if total_drop > 1e-12 and (recent_drop / total_drop) < rel_tol:
+            converged = True
 
     x_cand = _project_unit(np.asarray(state["V"][:, 0], dtype=np.complex128))
     return x_cand, state, done, converged

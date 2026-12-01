@@ -1,0 +1,14 @@
+diff --git a/config/active.json b/config/active.json
+index 1a41f49..e46610b 100644
+--- a/config/active.json
++++ b/config/active.json
+@@ -1,7 +1,7 @@
+ {
+   "pipeline": "hybrid_adaptive",
+   "overrides": {
+-    "instances": "all",
++    "instances": ["C_1.npz", "C_2.npz", "C_3.npz"],
+     "time_limits": [5.0, 20.0]
+   }
+ }
+\ No newline at end of file

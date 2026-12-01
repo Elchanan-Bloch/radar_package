@@ -1,0 +1,11 @@
+{
+  "name": "partner_fixed",
+  "stages": [
+    {
+      "step": "partner_solver",
+      "time_share": 1.0,
+      "max_iters": 1,
+      "params": {}
+    }
+  ]
+}

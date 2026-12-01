@@ -1,0 +1,40 @@
+{
+  "exp_folder": "2026-11-30_16-45-39_partner_fixed",
+  "timestamp": "2026-11-30_16-45-39",
+  "git_commit": "f2bda18",
+  "git_dirty": true,
+  "config": {
+    "pipeline_name": "partner_fixed",
+    "run": {
+      "instances": "all",
+      "time_limits": [
+        5.0,
+        20.0
+      ],
+      "seeds": [
+        42
+      ]
+    },
+    "logging": {
+      "track_progress": true,
+      "log_interval_sec": 0.025,
+      "save_solutions": true,
+      "git_mode": "record"
+    },
+    "hardware": {
+      "single_thread_blas": true,
+      "cpu_core": 0
+    },
+    "pipeline": {
+      "name": "partner_fixed",
+      "stages": [
+        {
+          "step": "partner_solver",
+          "time_share": 1.0,
+          "max_iters": 1,
+          "params": {}
+        }
+      ]
+    }
+  }
+}

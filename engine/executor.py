@@ -70,6 +70,7 @@ def execute_pipeline(param, max_time, pipeline_cfg, seed=42, tracker=None, log_i
         step_name = stage["step"]
         step_fn = STEP_REGISTRY[step_name]
         step_params = dict(stage.get("params", {}))
+        step_params.setdefault("max_time", max_time)
         if shared_ctx["V"] is not None:
             step_params["_shared_V"] = shared_ctx["V"]
 

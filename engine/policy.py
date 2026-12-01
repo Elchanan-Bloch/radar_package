@@ -31,7 +31,7 @@ def compute_adaptive_plan(param, max_time):
     rem_frac = max(0.10, 1.0 - fixed_overhead - frac_bm)
 
     frac_cd = min(0.10, 0.22 * rem_frac)
-    cd_max_iters = int(np.clip(np.floor(0.035 * s_budget), 8, 18))
+    cd_max_iters = int(np.clip(np.floor(0.035 * s_budget), 25, 150))
 
     frac_lbfgs_total = max(0.05, rem_frac - frac_cd)
     frac_lbfgs32 = 0.82 * frac_lbfgs_total

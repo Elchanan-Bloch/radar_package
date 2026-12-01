@@ -12,7 +12,7 @@ from engine.reference import update_reference_if_better
 from engine.tracker import ExperimentStorage, RunTraceCollector
 
 
-def resolve_instances(inst_cfg, public_dir="public"):
+def resolve_instances(inst_cfg, public_dir="generated"):
     all_files = sorted(glob.glob(os.path.join(public_dir, "*.npz")))
     if inst_cfg == "all":
         return all_files

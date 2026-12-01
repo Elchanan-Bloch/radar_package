@@ -1,0 +1,258 @@
+diff --git a/analysis/out/conv_all_t20.png b/analysis/out/conv_all_t20.png
+index 79ededd..457c5e5 100644
+Binary files a/analysis/out/conv_all_t20.png and b/analysis/out/conv_all_t20.png differ
+diff --git a/analysis/out/conv_all_t5.png b/analysis/out/conv_all_t5.png
+index db01e91..b873d05 100644
+Binary files a/analysis/out/conv_all_t5.png and b/analysis/out/conv_all_t5.png differ
+diff --git a/data/reference_optima.json b/data/reference_optima.json
+index ae5ec03..fcad124 100644
+--- a/data/reference_optima.json
++++ b/data/reference_optima.json
+@@ -45,9 +45,9 @@
+     "source": "2026-11-26_12-46-21_hybrid_adaptive (T=20.0s, seed=42)"
+   },
+   "C_3.npz": {
+-    "best_objective": 0.008450034963573,
++    "best_objective": 0.008300230184398679,
+     "certified_optimal": false,
+-    "source": "2026-11-26_13-06-44_hybrid_adaptive (T=20.0s, seed=42)"
++    "source": "2026-11-30_12-09-46_hybrid_adaptive (T=20.0s, seed=42)"
+   },
+   "D_2.npz": {
+     "best_objective": 0.012678215190248107,
+@@ -58,5 +58,40 @@
+     "best_objective": 0.012800356075442675,
+     "certified_optimal": false,
+     "source": "2026-11-26_15-38-51_hybrid_adaptive (T=20.0s, seed=42)"
++  },
++  "G1_N4096_J8.npz": {
++    "best_objective": -135.1365759223546,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=20.0s, seed=42)"
++  },
++  "G2_N4096_J24.npz": {
++    "best_objective": -136.76734181478977,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=5.0s, seed=42)"
++  },
++  "G3_N4096_J16_weighted.npz": {
++    "best_objective": -790.0606216671993,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=5.0s, seed=42)"
++  },
++  "G4_N2048_J32.npz": {
++    "best_objective": -78.05004954893522,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=20.0s, seed=42)"
++  },
++  "G5_N2048_J64.npz": {
++    "best_objective": -87.6037656066105,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=20.0s, seed=42)"
++  },
++  "G6_N1024_K900_J12.npz": {
++    "best_objective": -36.392583849857786,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=5.0s, seed=42)"
++  },
++  "G7_N6144_K5000_J0.npz": {
++    "best_objective": 1.655003217186407,
++    "certified_optimal": false,
++    "source": "2026-11-30_12-57-28_hybrid_adaptive (T=20.0s, seed=42)"
+   }
+ }
+\ No newline at end of file
+diff --git a/data/reference_optima.npz b/data/reference_optima.npz
+index 3f1692e..8c18ce9 100644
+Binary files a/data/reference_optima.npz and b/data/reference_optima.npz differ
+diff --git a/run_exp.py b/run_exp.py
+index 349f12a..fda42a0 100644
+--- a/run_exp.py
++++ b/run_exp.py
+@@ -12,7 +12,7 @@ from engine.reference import update_reference_if_better
+ from engine.tracker import ExperimentStorage, RunTraceCollector
+ 
+ 
+-def resolve_instances(inst_cfg, public_dir="public"):
++def resolve_instances(inst_cfg, public_dir="generated"):
+     all_files = sorted(glob.glob(os.path.join(public_dir, "*.npz")))
+     if inst_cfg == "all":
+         return all_files
+diff --git a/scripts/generate_benchmarks.py b/scripts/generate_benchmarks.py
+new file mode 100644
+index 0000000..9e22874
+--- /dev/null
++++ b/scripts/generate_benchmarks.py
+@@ -0,0 +1,74 @@
++import json
++import os
++import numpy as np
++
++
++def generate_instance(out_path, kind, N, K, J, seed, weighted_chirps=False):
++    rng = np.random.default_rng(seed)
++
++    meta = json.dumps({
++        "topic": "waveform",
++        "kind": kind,
++        "N": int(N),
++        "K": int(K),
++        "J": int(J),
++    })
++
++    # K interference sources (clutter / jammers)
++    freq = rng.uniform(-0.45, 0.45, size=K).astype(np.float64)
++    tau = rng.uniform(0.0, float(N - 1), size=K).astype(np.float64)
++    width = rng.uniform(max(2.0, 0.05 * N), max(8.0, 0.95 * N), size=K).astype(np.float64)
++    # Mix stationary tones (chirp=0) and swept-frequency jammers
++    chirp = np.where(
++        rng.random(size=K) < 0.5,
++        0.0,
++        rng.uniform(-0.005, 0.005, size=K),
++    ).astype(np.float64)
++    amp = rng.uniform(0.05, 0.60, size=K).astype(np.float64)
++
++    # J desired signals (wanted chirps)
++    if J > 0:
++        s_freq = rng.uniform(-0.40, 0.40, size=J).astype(np.float64)
++        s_chirp = rng.uniform(-0.004, 0.004, size=J).astype(np.float64)
++        if weighted_chirps:
++            s_amp = rng.uniform(0.10, 0.50, size=J).astype(np.float64)
++        else:
++            s_amp = np.full(J, 0.25, dtype=np.float64)
++    else:
++        s_freq = np.empty(0, dtype=np.float64)
++        s_chirp = np.empty(0, dtype=np.float64)
++        s_amp = np.empty(0, dtype=np.float64)
++
++    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
++    np.savez(
++        out_path,
++        freq=freq,
++        tau=tau,
++        width=width,
++        chirp=chirp,
++        amp=amp,
++        s_freq=s_freq,
++        s_chirp=s_chirp,
++        s_amp=s_amp,
++        meta=np.array(meta),
++    )
++    print(f"Generated {out_path}: N={N}, K={K}, J={J}")
++
++
++def main():
++    specs = [
++        ("generated/G1_N4096_J8.npz",           "G1", 4096, 3500,  8, 101, False),
++        ("generated/G2_N4096_J24.npz",          "G2", 4096, 3500, 24, 102, False),
++        ("generated/G3_N4096_J16_weighted.npz", "G3", 4096, 3200, 16, 103, True),
++        ("generated/G4_N2048_J32.npz",          "G4", 2048, 1800, 32, 104, False),
++        ("generated/G5_N2048_J64.npz",          "G5", 2048, 1800, 64, 105, False),
++        ("generated/G6_N1024_K900_J12.npz",     "G6", 1024,  900, 12, 106, False),
++        ("generated/G7_N6144_K5000_J0.npz",     "G7", 6144, 5000,  0, 107, False),
++        ("generated/G8_N6144_K5000_J16.npz",    "G8", 6144, 5000, 16, 108, True),
++    ]
++    for args in specs:
++        generate_instance(*args)
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/steps/init_wanted_chirp.py b/steps/init_wanted_chirp.py
+index 5abd838..1c9a7c1 100644
+--- a/steps/init_wanted_chirp.py
++++ b/steps/init_wanted_chirp.py
+@@ -7,62 +7,31 @@ def _project_unit(y):
+ 
+ 
+ def step_init_wanted_chirp(x, param, state, n_iters, rng, params):
+-    """
+-    Evaluate all J wanted chirps directly on the unimodular torus, test phase-aligned
+-    superpositions of the top chirps, and return the best feasible initialization.
+-    """
+-    Sm = getattr(param, "S", None)
+-    if Sm is None or np.ndim(Sm) != 2 or Sm.shape[0] != param.N or Sm.shape[1] == 0:
+-        return x, state, 1, True
+-
+-    N, J = Sm.shape
+-    A = param.A
+-
+-    # 1. Project all J individual chirps onto the unit torus and evaluate exact objective
+-    cands = [_project_unit(np.asarray(Sm[:, j], dtype=np.complex128)) for j in range(J)]
+-
+-    X_mat = np.column_stack(cands)
+-    AX = A @ X_mat
+-    objs = np.real(np.sum(np.conj(X_mat) * AX, axis=0)) / N
+-    order = np.argsort(objs)
+-
+-    # 2. If J >= 2, generate phase-aligned blends of the top-2 and top-3 chirps
+-    blend_cands = []
+-    if J >= 2:
+-        s1 = np.asarray(Sm[:, order[0]], dtype=np.complex128)
+-        s2 = np.asarray(Sm[:, order[1]], dtype=np.complex128)
+-        s1 /= max(np.linalg.norm(s1), 1e-12)
+-        s2 /= max(np.linalg.norm(s2), 1e-12)
+-
+-        for w in (0.5, 1.0):
+-            for k in range(8):
+-                phi = 2.0 * np.pi * k / 8.0
+-                blend_cands.append(_project_unit(s1 + w * np.exp(1j * phi) * s2))
+-
+-    if J >= 3:
+-        s3 = np.asarray(Sm[:, order[2]], dtype=np.complex128)
+-        s3 /= max(np.linalg.norm(s3), 1e-12)
+-        for k in range(4):
+-            phi = 2.0 * np.pi * k / 4.0
+-            blend_cands.append(_project_unit(s1 + 0.7 * s2 + 0.5 * np.exp(1j * phi) * s3))
+-
+-    best_x = x
+-    best_obj = float(param.objective(x))
+-
+-    # Best individual chirp
+-    if float(objs[order[0]]) < best_obj:
+-        best_obj = float(objs[order[0]])
+-        best_x = np.ascontiguousarray(cands[order[0]], dtype=np.complex128)
+-
+-    # Best blended chirp
+-    if blend_cands:
+-        B_mat = np.column_stack(blend_cands)
+-        AB = A @ B_mat
+-        b_objs = np.real(np.sum(np.conj(B_mat) * AB, axis=0)) / N
+-        b_best = int(np.argmin(b_objs))
+-        if float(b_objs[b_best]) < best_obj:
+-            best_obj = float(b_objs[b_best])
+-            best_x = np.ascontiguousarray(blend_cands[b_best], dtype=np.complex128)
+-
+-    out_state = {"top_chirp_cands": [cands[i] for i in order[:min(4, J)]]}
+-    return best_x, out_state, 1, True
+\ No newline at end of file
++    """Initialize from the phase of the wanted chirp with best gain-to-interference ratio."""
++    S = getattr(param, "S", None)
++    J = getattr(param, "J", 0)
++    if S is None or J == 0 or np.ndim(S) != 2 or S.shape[1] == 0:
++        return np.ascontiguousarray(x, dtype=np.complex128), state, 1, True
++
++    A = np.ascontiguousarray(param.A, dtype=np.complex128)
++    S_mat = np.ascontiguousarray(S, dtype=np.complex128)
++
++    norms = np.linalg.norm(S_mat, axis=0)
++    u = S_mat / np.where(norms > 1e-15, norms, 1.0)
++
++    # Interference energy in direction u_j: u_j^H (C C^H) u_j = u_j^H A u_j + ||S^H u_j||^2
++    quad_A = np.real(np.sum(np.conj(u) * (A @ u), axis=0))
++    wanted_overlap = np.sum(np.abs(S_mat.conj().T @ u) ** 2, axis=0)
++    interference = np.maximum(quad_A + wanted_overlap, 1e-30)
++
++    scores = (norms ** 2) / interference
++    best_idx = int(np.argmax(scores))
++    x_best = _project_unit(S_mat[:, best_idx])
++
++    # Optional phase noise jitter
++    noise_std = float(params.get("noise_std", 0.0))
++    if noise_std > 0.0:
++        jitter = np.exp(1j * rng.normal(0.0, noise_std, size=param.N))
++        x_best = _project_unit(x_best * jitter)
++
++    return np.ascontiguousarray(x_best, dtype=np.complex128), state, 1, True
+\ No newline at end of file
